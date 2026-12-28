@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.19（2026-12-28）。基于 v1.18 审查意见修订：明确 `/admin/login` 为唯一未认证管理事务例外及 CSRF/Origin 阶段、写前预筛仅使用单调数据避免误拒绝、补 `/admin/login` IP 级限流与锁定后零业务写入、平台计量测试区分本地与非生产 Cloudflare 环境并纳入配置下调失败路径、Free 计划下 B2/B1 预算硬上限写入 SQL 约束。
+> 版本 v1.20（2026-12-28）。基于 v1.19 审查意见修订：T-ENTRY 路径配额改为显式条件分支并与各路径 W 逐项对账、B0 平台请求额度诚实列为不可保证的剩余风险并下调 WAF 全站速率、统一 WAF→Tier B→T-ENTRY 执行顺序契约、明确熔断期 T-FINAL 不执行由 T-ZOMBIE 延迟释放、澄清登录锁定期间仍产生 T-ENTRY W=6。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 十九轮审查落实索引
+### 0.2 二十轮审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -50,6 +50,7 @@
 | v1.16 审查 1 P1 | §5.2 T-ENTRY 写前只读/内存预筛、§5.5 失败 batch 的平台计量诚实边界、§10 平台计量实测门禁 |
 | v1.17 审查 1 P0 + 1 P2 | §5.2/§5.5 T-ENTRY 收敛为纯入口事务（管理入口 W=6）、管理写操作独立事务 W 契约、§5.2 预筛 `>` 对齐原子准入 |
 | v1.18 审查 1 P0 + 3 P1 + 1 P2 | §5.2/§8.2 `/admin/login` 唯一未认证事务例外与 CSRF/Origin 阶段、预筛仅用单调数据、登录 IP 限流与锁定后零业务写入、§5.5/§10 双环境平台计量门禁、Free 计划 B2/B1 硬上限 SQL 约束 |
+| v1.19 审查 2 P0 + 3 P1 | §5.2 T-ENTRY 路径配额显式条件分支与逐路径 W 对账、§2.2/§5.6 B0 不可保证风险与 WAF 60/min、统一 WAF→Tier B→T-ENTRY 顺序、§5.7 熔断期 T-FINAL 不执行由 T-ZOMBIE 延迟释放、登录锁定仍计 T-ENTRY W=6 |
 
 ---
 
@@ -59,7 +60,7 @@
 
 ```
 src/
-  index.ts                 入口：fetch(request, env, ctx)，路由分发、T-ENTRY 入站总请求闸（所有非 /healthz 请求最先执行）、顶层异常兜底
+  index.ts                 入口：fetch(request, env, ctx)，路由分发、WAF/Tier B 之后的 T-ENTRY 入站准入闸（所有非 /healthz 请求的第一个 D1 事务）、顶层异常兜底
   config.ts                默认配置、环境变量解析、配置 TTL 缓存
   types.ts                 Env / 协议 / DB 行类型定义
   lib/
@@ -277,8 +278,8 @@ CREATE INDEX IF NOT EXISTS idx_access_logs_ts ON access_logs(ts DESC);
 
 | 名称 | 约束对象 | 性质 | 执行 | 失败策略 |
 |---|---|---|---|---|
-| **B0 平台请求额度** | 账户级 Workers Free 100,000 请求/天（共享） | 平台硬上限，Worker 无法实时读取 | Dashboard 用量监控 + WAF 前置拦截 | 1027 不可由 Worker 阻止 |
-| **B1 内部准入请求预算** `worker_daily_request_cap` | **成功通过入口事务 T-ENTRY 的入站非 `/healthz` 请求数（admitted requests）** | 硬限制（全局原子） | **每个入站请求最先执行 T-ENTRY `requests+1`**，早于任何上游预检、缓存查询、Range/304 前置判定；T-ENTRY 完整提交才计入，任一条件失败则整批回滚、零 D1 写入（不消耗 B1/B2）；**内部上游 HEAD 预检不计 B1**（§2.3） | D1 不可用 → 503 fail-closed |
+| **B0 平台请求额度** | 账户级 Workers Free 100,000 请求/天（共享） | 平台硬上限，**Worker 内部无法提供可证明的每日硬上限（剩余风险）** | WAF 边缘前置限速 60 请求/分钟（60×1440=86,400/天，理论低于平台 100,000；若按 IP 限速则分布式来源不受此上界约束）+ Dashboard 用量监控 | 1027 不可由 Worker 阻止；**明确列为不可保证的剩余风险** |
+| **B1 内部准入请求预算** `worker_daily_request_cap` | **成功通过入口事务 T-ENTRY 的入站非 `/healthz` 请求数（admitted requests）** | 业务准入预算（非平台请求保护） | **每个入站请求最先执行 T-ENTRY `requests+1`**，早于任何上游预检、管理员认证、业务授权、缓存查询、Range/304 前置判定；T-ENTRY 完整提交才计入，任一条件失败则整批回滚、零 D1 写入（不消耗 B1/B2）；**内部上游 HEAD 预检不计 B1**（§2.3） | D1 不可用 → 503 fail-closed |
 | **B2 内部 D1 写行预算** `d1_daily_write_budget` | 本 Worker 全部 D1 写行（含主键/二级索引） | 全局单调累计最坏写行预扣，**按实际 UTC 写入日归属 `d1_write_ledger[?write_day]`** | 每个写事务按 §5.5 预扣完整 W（含账本表自身写入）；非终态事务额外预留 `SETTLE_W_MAX = 7 × (活跃租约数 + 本次新建租约数)` 终态余量；终态事务可用当日完整预算 | 非终态写失败 → 拒绝新写/停流；终态写由当日预留余量保障 |
 | **B3 业务下载额度** | 并发、下载次数、字节、IP/令牌配额 | 硬限制（全局原子预占） | §5.1–5.4 断言事务状态机；未知长度支持 T-TOPUP；僵尸尾量最坏计提 | 拒绝新下载，已获准下载继续 |
 
@@ -288,6 +289,7 @@ CREATE INDEX IF NOT EXISTS idx_access_logs_ts ON access_logs(ts DESC);
 - **全部到达 Worker 的入站请求（attempts）**：包括被 T-ENTRY 拒绝（B2 耗尽、`circuit_open=1`、B1 达上限、路径配额不足或 D1 故障）的请求；这类请求由 **B0 平台额度 + WAF 前置速率规则 + Cloudflare Dashboard Workers 请求量监控** 覆盖，仪表盘不得把 B1 当作全量请求数。
 - **准入请求（admitted，`budget_state.requests`）**：仅 T-ENTRY 完整提交的请求。因 T-ENTRY 是单个原子事务，拒绝时整批回滚、**零 D1 写入**；Worker 不可能在 D1 不可用或 B2 耗尽时再原子地全局累计「失败请求数」（那本身需要一次 D1 写入）。
 - 因此 B1 是「内部准入请求预算」，B0 是「全部入站请求的平台额度」；两者在监控面板分列显示，文档与测试一律使用「准入请求数」表述。
+- **B0 剩余风险（不可保证，必须明示）**：Workers Free 无法在 Worker 或 WAF 内提供可证明的全局每日 100,000 请求硬上限——B1 是请求到达 Worker 后的准入计数，WAF 60/min 仅在按 Zone 统一限速时对应 86,400/天，按 IP 限速时分布式来源可叠加；`/healthz` 不写 D1 但仍消耗平台请求额度；B1 达上限后拒绝请求本身也消耗 Worker 请求。超出平台额度时返回 `1027`，所有请求失败。**不得把 B1 20,000/80,000 或 WAF 速率描述为等效的每日平台请求硬保护**；依据所有者说明第 3 条，该边界与「无实时额度 API」一并保留为 Cloudflare Dashboard 用量监控项，上线后按实测复核并决定是否升级 Paid。
 
 ### 2.3 B1 入站请求与内部 HEAD 预检的计数口径
 
@@ -400,6 +402,10 @@ JSON `{ "error": { "code": "...", "message": "...", "retry_after": 60 } }`：`AU
 >
 > **统一 B2 写法**：每个写事务生成唯一 `?claim_id`，在同一 `db.batch` 中先执行 `INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING` + `UPDATE d1_write_ledger SET rows_estimated = rows_estimated + ?W, last_claim_id = ?claim_id WHERE day=?write_day AND rows_estimated + ?W (+ 终态余量) <= d1_daily_write_budget`。其中 `?W` 已含这两条账本语句自身的写行（最坏 2+1=3）。**非终态事务加 `SETTLE_W_MAX × (活跃租约数 + 本次新建租约数)` 的终态余量（`SETTLE_W_MAX = 7`，取 T-FINAL 最坏 7 行，T-ZOMBIE 6 行 ≤ 7）；终态事务用当日完整预算**（证明见 §5.5）。
 
+**统一执行顺序契约（全请求唯一口径，先于 T-ENTRY 的是边缘与内存检查）**：
+`1. WAF 边缘限速（0 D1）` → `2. Tier B isolate 内存 LRU（0 D1）` → `3. T-ENTRY（第一个 D1 写事务，B2+B1 原子提交）` → `4. 路径业务（只读检查 / 上游预检 / T-ACQUIRE / 管理员认证与业务事务）`。
+`/admin/login` 同样遵守此顺序：WAF → Tier B → T-ENTRY → Origin/CSRF → 只读锁定检查 → T-ADMIN-LOGIN（§5.2 后文）。因此 Tier B 与 WAF **先于** T-ENTRY 保护其 D1 写入成本；T-ENTRY 是「第一个 D1 事务」，不是「请求最先执行的检查」。
+
 **T-ENTRY 写前预筛（0 次 D1 写入，最小化失败写批次；仅使用单调数据，避免误拒绝）**：
 在进入 T-ENTRY 写事务之前，先执行不产生任何 D1 写入的快速检查：
 1. WAF 速率规则与 Tier B isolate 内存 LRU（10s/60s 突发；含 `/admin/login` 的独立 IP 限流，见 §5.6）→ 超阈直接 429；
@@ -426,15 +432,25 @@ WHERE day = ?today
   AND requests < (SELECT worker_daily_request_cap FROM settings WHERE id=1)
   AND (SELECT circuit_open FROM settings WHERE id=1) = 0
 
--- 3) 路径配额写入（?claim_id 守卫；用户 HEAD 四条 UPSERT：ip_quota head key + ip_day + ip_hour + token_quota）
+-- 3) 路径配额写入：仅条件分支执行，普通公开读 / GET 下载入口 / 所有 /admin/* 入口为 0 行
+--    用户 HEAD：ip_quota(head key) + ip_day + ip_hour + token_quota 四条 UPSERT（过期重置 count=1）
+--    授权申请：ip_day + ip_hour 两条 UPSERT（条件含 auth_ip_hour_cap/auth_ip_day_cap）
 -- 4) 断言
 INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
   EXISTS (SELECT 1 FROM d1_write_ledger WHERE day=?write_day AND last_claim_id=?claim_id)
   AND EXISTS (SELECT 1 FROM budget_state WHERE day=?today AND last_claim_id=?claim_id)
-  AND <路径配额写入断言：对应配额行 last_claim_id=?claim_id>
+  AND <路径配额写入断言：对应分支的配额行 last_claim_id=?claim_id；无配额分支为空真>
 )
 ```
-`?W`：公开读、GET 下载入口与**所有 `/admin/*` 入口** **6**、用户 HEAD **14**（6 + 2×4）、授权申请 **10**（6 + 2×2）。**T-ENTRY 绝不包含 `admin` 登录计数、Session 校验、仓库/Release/配置等业务写入**；这些操作全部在 T-ENTRY 提交且管理员认证/CSRF/业务校验通过之后，由 §5.2「管理员独立事务」各自执行并预扣 B2。T-ENTRY 失败（429/503）立即拒绝，不发起任何上游请求。
+**逐路径 W 对账（每条 SQL 与写行逐项对应）**：
+
+| 入口 | 账本 INSERT+UPDATE | budget_state INSERT+UPDATE | 路径配额 UPSERT | 最坏实际 | `?W` |
+|---|---|---|---|---|---|
+| 公开读 / GET 下载入口 / 所有 `/admin/*` | 2+1=3 | 2+1=3 | **0 行** | 6 | **6** |
+| 用户 HEAD | 3 | 3 | 4 × 2 = 8 | 14 | **14** |
+| 授权申请 `/v1/auth/token` | 3 | 3 | 2 × 2 = 4 | 10 | **10** |
+
+因此 W=6 的路径**确实不执行任何配额 UPSERT**；只有用户 HEAD 与授权申请执行条件分支并分别使用 W=14 / W=10。
 **命名澄清**：全文「head_ip_quota」**不是独立表**，而是 `ip_quota` 中 `<hour>|head|<ip>` 的 key 类型；Schema 仅一张 `ip_quota` 表。用户 HEAD 四条 UPSERT 均带 `expires_at <= ?now THEN 1 ELSE count + 1` 与 `last_claim_id = ?claim_id`。
 
 **T-ACQUIRE（仅 GET 下载 / Git 会话预占；W=14，无终态预付；B1 已在 T-ENTRY 计入）**：
@@ -597,10 +613,10 @@ WHERE day = ?lease_day
 **事务边界保证与 `/admin/login` 唯一例外**：
 - 除 `/admin/login` 外，所有 `/admin/*` 请求在 T-ENTRY（W=6）提交后必须通过 `__Host-` Session + CSRF 校验，才进入对应管理员独立事务；未通过认证即 401/403 返回，**零业务表写入**；`POST /admin/releases/import` 只调用 `api.github.com` 返回候选，不写 D1。
 - **`POST /admin/login` 的执行阶段（唯一允许在未认证状态下触发管理员业务写入的路径）**：
-  1. T-ENTRY（W=6）提交；
-  2. WAF + Tier B `/admin/login` IP 级限流（§5.6）；
+  1. WAF + Tier B `/admin/login` IP 级限流（§5.6，先于 T-ENTRY，保护其 D1 写入成本）；
+  2. T-ENTRY（W=6）提交；
   3. `Origin`/`Sec-Fetch-Site` 与登录表单 CSRF double-submit 校验（令牌由 `GET /admin/login` 下发，此时无需 Session）；
-  4. **只读** `SELECT password_hash, login_failed_count, login_locked_until FROM admin WHERE id=1`；若 `login_locked_until > now` → 直接 429 `AUTH_RATE_LIMITED`，**不执行 `T-ADMIN-LOGIN`、零业务写行**（仅 T-ENTRY W=6）；
+  4. **只读** `SELECT password_hash, login_failed_count, login_locked_until FROM admin WHERE id=1`；若 `login_locked_until > now` → 直接 429 `AUTH_RATE_LIMITED`，**不执行 `T-ADMIN-LOGIN`、零业务写行**（但仍已产生 T-ENTRY W=6 的入口写入，由前置 WAF/Tier B 限速抑制）；
   5. WebCrypto PBKDF2 校验密码（失败/成功均进入 `T-ADMIN-LOGIN` W=4：失败 `login_failed_count+1` 与必要时 `login_locked_until`，成功清零计数并签发 Session）；
   6. 只有 `T-ADMIN-LOGIN` 提交后才建立 Session；后续 `/admin/*` 请求均走认证后阶段。
 因此「未认证请求不得进入管理独立事务」的准确表述为：**除 `/admin/login` 的 `T-ADMIN-LOGIN` 外，未认证请求不得进入任何管理员独立事务**。
@@ -736,7 +752,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 | Tier B 短窗口快速拒绝 | 入口 `/v1/auth/token`、`/v1/update`、`/v1/download/*`、`/gh/*` 与 **`/admin/login`**（其他 `/admin/*` 与 `/healthz` 除外）；key=`CF-Connecting-IP`/`jti`；10s/60s 突发 | isolate 内存 LRU（TTL 60s） | 本地近似 | 429；内存满降级仅 Tier A |
 | Tier C 延迟聚合 | 按仓库统计、缓存 HIT/MISS、访问日志（T-B2-RESERVE ≤9/批） | isolate 累加器 → ≤30s 落库 | 最终近似 | 丢弃统计，不影响已获准下载 |
 
-- `/healthz` 0 D1、200 degraded，WAF 严格限速（10 请求/分钟/IP）；`/v1/status`、`/v1/update` 60/分钟；**`POST /admin/login` 独立 WAF 限速 10 请求/分钟/IP + Tier B 5 请求/分钟/IP、20 请求/小时/IP**；全站 600/分钟（**覆盖全部 attempts，含被 T-ENTRY 拒绝的请求，是 B0 平台请求额度的前置防线**）；管理员账户锁定期间只读检查即 429，不触发 `T-ADMIN-LOGIN`（仅 T-ENTRY W=6），防止登录入口成为 D1 配额攻击面；
+- `/healthz` 0 D1、200 degraded，WAF 严格限速（10 请求/分钟/IP）；`/v1/status`、`/v1/update` 60/分钟；**`POST /admin/login` 独立 WAF 限速 10 请求/分钟/IP + Tier B 5 请求/分钟/IP、20 请求/小时/IP**（均先于 T-ENTRY）；**全站 WAF 60 请求/分钟**（理论 86,400/天，见 §2.2 B0 剩余风险）；管理员账户锁定期间只读检查即 429，不触发 `T-ADMIN-LOGIN`（仅 T-ENTRY W=6），防止登录入口成为 D1 配额攻击面；
 - `settings`/`repos` 缓存 10 秒（最大撤销延迟 10 秒）；D1 故障绝不使用缓存白名单放行；
 - **7429**：只读/幂等退避重试 ≤2 次；预算事务仅允许以**同一 `txn_claim_id`** 重试一次（首次已提交则因 CAS/state 失效回滚，读状态判定）；禁止用新 claim 盲目重试写事务。
 
@@ -746,7 +762,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 |---|---|---|---|---|---|---|
 | D1 超时/过载 | 200 (degraded) | 503 或缓存状态标 degraded | 503 | 503 fail-closed | 503 fail-closed | 双闸门停流，尽力 T-FINAL |
 | GitHub 上游异常/非法重定向 | 200 | 200 | 200（缓存清单） | 正常 | 502 安全失败 | 断开并 T-FINAL 原子结算 |
-| 内部熔断 `circuit_open` | 200 | 200 | 200（清单可读） | 429/503 | 拒绝新下载 | T-HEARTBEAT 检查 circuit_open → R2 → 停流并 T-FINAL |
+| 内部熔断 `circuit_open` | 200 | 200 | 200（清单可读） | 429/503 | 拒绝新下载 | **T-HEARTBEAT 检查 circuit_open → R2 → 双闸门停流；T-FINAL 同样要求 `circuit_open=0`，故熔断期立即结算被禁止，已停止的下载保留预占与并发名额，由 T-ZOMBIE 在 `lease_heartbeat_ttl_ms`（60s）后以 `MIN(R,W)` 计提并完整释放 R（延迟释放，fail-closed 取舍）** |
 | 管理员暂停 `downloads_paused` | 200 | 正常 | 正常 | 正常 | 503 `DOWNLOADS_PAUSED` | 已预占下载继续（心跳不检查此开关） |
 
 ### 5.8 数据生命周期与清理
@@ -890,7 +906,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 3. 改密更新 D1 并 `password_epoch + 1`，旧 Session 失效；回滚不改变 D1 密码；
 4. Secrets：`TOKEN_SECRET`、`SESSION_SECRET`、`IP_HASH_SECRET`，管理端导入可选 `GITHUB_TOKEN`；
 5. PBKDF2 参数：HMAC-SHA256，盐 16 字节，派生 32 字节，迭代默认 100,000（真实 `workerd` 按 Free 10 ms CPU 实测调参），格式 `pbkdf2$<iter>$<salt_b64>$<hash_b64>`，恒定时间比较；
-6. `__Host-` Cookie（HttpOnly/Secure/SameSite=Strict）+ HMAC 载荷 `epoch`/`exp`/`csrf`；CSRF double-submit + Origin/Sec-Fetch-Site；登录表单 CSRF 令牌由 `GET /admin/login` 下发、在 `T-ADMIN-LOGIN` 之前校验；锁定期间只读判定即 429、不触发 `T-ADMIN-LOGIN`；登录失败计数与锁定由 `T-ADMIN-LOGIN` 独立事务写 `admin`（W=4，各自预扣 B2）。
+6. `__Host-` Cookie（HttpOnly/Secure/SameSite=Strict）+ HMAC 载荷 `epoch`/`exp`/`csrf`；CSRF double-submit + Origin/Sec-Fetch-Site；登录表单 CSRF 令牌由 `GET /admin/login` 下发、在 `T-ADMIN-LOGIN` 之前校验；锁定期间只读判定即 429、不触发 `T-ADMIN-LOGIN`（但仍已产生 T-ENTRY W=6 的入口写入）；登录失败计数与锁定由 `T-ADMIN-LOGIN` 独立事务写 `admin`（W=4，各自预扣 B2）。
 
 ---
 
@@ -913,7 +929,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 2. **T-ENTRY / B1 准入语义**：每日首请求创建预算行；上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2；**T-ENTRY 拒绝路径（B2 耗尽、`circuit_open=1`、B1 达上限、配额不足）断言 `tx_guard` 整批回滚、持久状态零写入、`requests` 不增加**；**失败 batch 平台计量专项测试（双环境）**：① 本地 `workerd`/D1 验证回滚、持久状态与 `meta.rows_written`；② 独立非生产 Cloudflare Worker/D1 测试环境（不部署生产）连续 N 次失败请求，对比 Dashboard/Analytics `Rows written` 前后差值，覆盖 T-ENTRY 拒绝路径与 `T-ADMIN-SETTINGS` 配置下调失败路径；写前预筛命中时断言 0 次 `db.batch()` 写调用；预筛误拒绝测试：缓存 `active_leases` 偏高或 `circuit_open`/预算上调后，断言单调预筛不误拒绝原子准入可成功的请求；登录入口测试：IP 限流、锁定期间零 `T-ADMIN-LOGIN` 写入、CSRF/Origin 校验阶段；并由 WAF/Dashboard 覆盖 attempts 计数；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
 3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 14`；0 行/崩溃零部分写入；`d1_write_ledger[?write_day]` `+14`。
 4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_write_ledger[?write_day]` 每次 `+6` 且不超过预算**；完整字段断言（B2 侧 `rows_estimated`，B3 侧 `bytes_out`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
-5. **熔断**：`circuit_open=1` → R2 停流；`downloads_paused=1` → 已预占继续。
+5. **熔断与锁定 Delayed 清理**：`circuit_open=1` → T-HEARTBEAT/T-FINAL 均 R2，停流且**立即 T-FINAL 不执行**，断言 T-ZOMBIE 在 60s 后计提 `MIN(R,W)` 并完整释放 R、并发名额与 `bytes_reserved` 恢复（§5.7 明确行为）；`downloads_paused=1` → 已预占继续；锁定期间登录请求断言仅 T-ENTRY W=6、零 `T-ADMIN-LOGIN` 写入
 6. **T-TOPUP / T-UPGRADE / Git**：512 MiB 仅未知长度；公式不含 `+delta`；T-UPGRADE 在 0 响应体字节前完成；Git POST 流式 1 MiB。**T-UPGRADE 并发测试**：心跳先提交→扩容后提交；扩容先提交→旧心跳提交失败；两个扩容并发；扩容与 T-FINAL 并发。
 7. **Range / 304 / 416**：全 Range 形式；前置 416/304 不计下载；后置由 T-FINAL(`final_delta=0`) 释放；206 区间与校验器一致性。
 8. **缓存与异常矩阵**：真实 `workerd` 原生切片、`If-Range` 剥离 `Range`、异常矩阵、30–40 MB 无整包缓冲。
