@@ -38,26 +38,29 @@
 
 ## 第二部分：创建 D1 数据库
 
-> 以下均在 **Cloudflare Dashboard（网页）** 中操作。
+> **⭐ 普通用户请优先使用「Dashboard 五步初始化」**：只靠浏览器、不需要 Node.js/npm/Wrangler/命令行，也避免一次性粘贴完整 SQL 时可能出现的 `No SQL statements detected`。
+> 👉 **完整逐步图文说明见：[docs/D1-DASHBOARD-SETUP.md](D1-DASHBOARD-SETUP.md)**（五个独立 SQL 文件，按顺序 1→2→3→4→5 执行，附每步 GitHub Raw 链接、失败处理与最终验证 SQL）。
+
+### 方式 A（推荐）：Dashboard 图形界面五步初始化
 
 1. 登录 Cloudflare Dashboard，在左侧菜单进入 **Workers & Pages** → **D1**（不同界面版本可能显示为「D1 SQL Database」）。
 2. 点击 **Create database**（创建数据库）。
 3. 填写数据库名称，例如 `cf-oug-test`（**独立测试环境请用带 `-test` 的名字，避免误用生产库**）。
-4. 点击创建。创建成功后，数据库会出现在 D1 列表中，状态可用。
-5. 点击刚创建的数据库名称，进入数据库详情页，打开 **Console**（SQL 控制台）。
-6. 打开本仓库的 `migrations/0001_init.sql` 文件，把**全部内容**复制粘贴到 Console 的 SQL 输入框，点击执行（Run / Execute）。
-7. **如何确认成功**：执行后无报错，且 Console 中能查询到 12 张表。可以执行下面这条 SQL 核对：
-   ```sql
-   SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;
-   ```
-   应看到 `admin`、`repos`、`settings`、`budget_state`、`d1_write_ledger`、`tx_guard`、`ip_quota`、`token_quota`、`download_leases`、`release_manifest`、`repo_daily_stats`、`access_logs`。
-8. 再执行下面这条 SQL 确认默认配置行已写入：
-   ```sql
-   SELECT id, protocol_version, api_version, worker_daily_request_cap, d1_daily_write_budget FROM settings WHERE id=1;
-   ```
-   应返回 1 行，`protocol_version` 为 `v1`，`worker_daily_request_cap` 为 `20000`。
+4. 点击创建，进入数据库详情页并打开 **Console**（SQL 控制台）。
+5. 按 **[docs/D1-DASHBOARD-SETUP.md](D1-DASHBOARD-SETUP.md)** 中的第 1 步到第 5 步，依次执行 `migrations/dashboard/01_core_tables.sql` ～ `05_initial_settings.sql`，每步确认无报错再进入下一步。
+6. 五步完成后按说明书执行最终验证 SQL，应看到 **12 张业务表 + 3 个显式索引**，且 `settings` 表有 1 行初始化记录。
 
-> `migrations/0001_init.sql` 与 `src/data/schema.sql` 内容完全一致；所有初始化写操作都在这一个文件里，不需要手动建表。
+### 方式 B（备选）：原始完整迁移文件
+
+若你使用自动化迁移工具，或确认 Dashboard Console 可以一次执行完整迁移，可执行 `migrations/0001_init.sql`（与 `src/data/schema.sql` 完全一致）。这是**原始迁移基准**，也是 Dashboard 五个 SQL 文件的核对来源；两者最终数据库结构与初始化数据完全相同，由自动化测试 `tests/migrations.test.js` 持续保证一致。普通用户若粘贴该文件时遇到 `No SQL statements detected`，请改用上面的方式 A，不要反复重试。
+
+**快速核对（方式 A / B 通用）**：
+
+```sql
+SELECT id, protocol_version, api_version, worker_daily_request_cap, d1_daily_write_budget FROM settings WHERE id=1;
+```
+
+应返回 1 行，`protocol_version` 为 `v1`，`worker_daily_request_cap` 为 `20000`。更完整的结果核对见 [docs/D1-DASHBOARD-SETUP.md](D1-DASHBOARD-SETUP.md) 第五部分。
 
 ---
 
@@ -311,7 +314,7 @@ curl -s -X POST https://<你的测试地址>/v1/auth/token \
 |---|---|
 | 访问 `/healthz` 失败或超时 | Worker 未部署成功、域名 DNS 未生效；先在 Dashboard 看部署状态，再用自动分配的 `*.workers.dev` 地址测试 |
 | `/v1/status` 返回 503 且提示 `D1 binding DB missing` | 第四部分 D1 Binding 变量名不是 `DB`，或绑定到了错误数据库；回到 Variables & Secrets 修正并重新部署 |
-| 数据库初始化报错 | 检查是否完整复制 `migrations/0001_init.sql`；若表已部分存在，本脚本使用 `CREATE TABLE IF NOT EXISTS`，可重复执行；`settings` 初始化使用 `ON CONFLICT DO NOTHING` |
+| 数据库初始化报错 / `No SQL statements detected` | 普通用户请改用 [docs/D1-DASHBOARD-SETUP.md](D1-DASHBOARD-SETUP.md) 的五步方式，每次只粘贴一个纯 SQL 文件，不要带 Markdown 代码围栏；失败即停止并反馈错误信息；若表已部分存在，本脚本使用 `CREATE TABLE IF NOT EXISTS` 与 `ON CONFLICT DO NOTHING`，可重复执行 |
 | 管理员无法登录 | 密码错误；或 `admin` 表未插入哈希；或浏览器禁用了 Cookie / 未使用 HTTPS（Cookie 需要 `Secure`）；连续失败 5 次会锁定 10 分钟 |
 | 登录成功但操作面板报错 | CSRF 校验失败：请刷新页面重新登录，不要跨标签页混用登录状态；确认 `__Host-` Cookie 正常保存 |
 | GitHub 上游请求失败（502） | 仓库未加入白名单、上游 GitHub 暂时不可用、重定向目标主机不在精确白名单内，或上游 HEAD 超过 10 秒；检查仓库名和大小写后重试 |

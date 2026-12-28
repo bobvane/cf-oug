@@ -30,7 +30,8 @@ CF-OUG（Cloudflare Open Update Gateway）是一个运行在 **Cloudflare Worker
 
 ## 部署与验证教程
 
-完整逐步教程见 **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**（面向非专业开发人员，包含准备、D1、Worker、Binding、Secrets、域名与 WAF、首次验证、日常维护、常见问题）。
+- **首次部署 D1 数据库（推荐，纯网页五步操作）**：**[docs/D1-DASHBOARD-SETUP.md](docs/D1-DASHBOARD-SETUP.md)** —— 不需要安装 Node.js、npm、Wrangler 或命令行，只需打开 GitHub 与 Cloudflare Dashboard，依次执行 5 个独立纯 SQL 文件。
+- **完整逐步部署教程**：**[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** —— 包含准备、D1、Worker、Binding、Secrets、域名与 WAF、首次验证、日常维护、常见问题。
 
 ## 本地开发与构建
 
