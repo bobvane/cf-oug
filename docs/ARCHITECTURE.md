@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.14（2026-12-28）。基于 v1.13 审查意见修订：配置下调守卫先于账本自增执行并显式计入本事务 `+4`，明确 `?lease_day` 在 T-ENTRY 固定贯穿整请求（消除 UTC 午夜边界初始化缺口）。
+> 版本 v1.15（2026-12-28）。基于 v1.14 审查意见修订：配置下调守卫由「全部历史账本 MAX」改为「当前写入日账本 `d1_write_ledger[?write_day]`」，避免历史高峰长期阻塞管理员下调每日预算。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 十四轮审查落实索引
+### 0.2 十五轮审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -45,6 +45,7 @@
 | v1.11 审查 1 P0 | §2.1 `d1_write_ledger[实际写入日]`、§2.2/§5.2/§5.4/§5.5/§5.9 B2 与 B3 日归属分离，非终态事务预留 `4×活跃租约数` 终态余量 |
 | v1.12 审查 2 P0 + 1 P1 | §5.2/§5.5 `SETTLE_W_MAX = 7` 替代 4、T-ACQUIRE 守卫计入新建租约 `+1`、§2.3 用户 HEAD W=14 |
 | v1.13 审查 1 P0 + 1 P1 | §5.5 配置下调守卫显式计入本事务 `+4` 且先于账本自增执行、§5.2/§5.4 `?lease_day` 在 T-ENTRY 固定并贯穿整请求 |
+| v1.14 审查 1 P1 | §5.5 配置下调守卫由历史 `MAX(rows_estimated)` 改为当前写入日 `d1_write_ledger[?write_day]` |
 
 ---
 
@@ -653,7 +654,7 @@ UPDATE settings
 SET ..., updated_at = ?now, last_claim_id = ?claim_id
 WHERE id = 1
   AND COALESCE((SELECT bytes_out + bytes_reserved FROM budget_state WHERE day=?today),0) <= ?new_daily_byte_cap
-  AND (SELECT COALESCE(MAX(rows_estimated),0) FROM d1_write_ledger)
+  AND COALESCE((SELECT rows_estimated FROM d1_write_ledger WHERE day=?write_day),0)
       + 4                                          -- 本事务自身 B2 写行
       + 7 * (SELECT COUNT(*) FROM download_leases WHERE state='active')
       <= ?new_d1_daily_write_budget
@@ -674,7 +675,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
   AND EXISTS (SELECT 1 FROM settings WHERE id=1 AND last_claim_id=?claim_id AND updated_at=?now)
 )
 ```
-提交后恒有 `MAX(rows_estimated) + 7 × active_leases <= new_d1_daily_write_budget`：第 1 步用**自增前**账本显式加 `+4` 校验，第 2 步自增同样 `+4`，两者一致、不重复也不遗漏。反例核对：若当前 `MAX(rows_estimated)=100`、`active_leases=0`、`new_budget=102`，则 `100 + 4 + 0 > 102`，配置事务 R2 整批回滚，不会出现提交后 `104 > 102`。下调 `max_concurrent_downloads` 只阻止新预占，不影响已授权租约的终态结算（终态写行计入实际写入日账本，由当日非终态事务预留的 `7×active_leases` 余量保障）。**并发顺序**：D1 单库串行写；并发心跳/终态先提交则增量化入对应 `d1_write_ledger` 与 `budget_state`，配置事务守卫读到后拒绝破坏性下调；配置先提交则新上限已保证覆盖所有历史 ledger 日与终态余量。列入 §10 真实 `workerd` 并发测试。
+提交后恒有 `d1_write_ledger[?write_day].rows_estimated + 7 × active_leases <= new_d1_daily_write_budget`：第 1 步用**自增前**当日账本显式加 `+4` 校验，第 2 步自增同样 `+4`，两者一致、不重复也不遗漏。**只检查当前写入日、不检查全部历史 MAX**：历史日期的账本记录已结束的自然日消耗（保留 90 天仅用于审计），与新预算无关；未来日期账本从 0 开始，其活跃租约终态写行由「未来非终态事务预留 `7×active_leases`」保障（§5.5 证明）。反例核对 1：`当前日=1000, active=0, new_budget=20000`（历史某日 48,000）→ `1000 + 4 + 0 <= 20000`，允许下调；反例核对 2：`当前日=100, active=0, new_budget=102` → `100 + 4 + 0 > 102`，整批回滚，不出现提交后 `104 > 102`。下调 `max_concurrent_downloads` 只阻止新预占，不影响已授权租约的终态结算（终态写行计入实际写入日账本，由当日非终态事务预留的 `7×active_leases` 余量保障）。**并发顺序**：D1 单库串行写；并发心跳/终态先提交则增量化入对应 `d1_write_ledger` 与 `budget_state`，配置事务守卫读到后拒绝破坏性下调；配置先提交则新上限已保证覆盖当前写入日账本与终态余量（历史日不参与）。列入 §10 真实 `workerd` 并发测试。
 
 **实测校准门禁（开发阶段、不部署生产）**：在真实 `workerd`/D1 上对每个事务分别测「UPSERT 插入新行」与「UPSERT 更新旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`；超出则上调 W 后方可发布。
 
@@ -859,7 +860,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 对每个事务验证 **R1 / R2 / R3** 并断言 §5.9 I1–I6：
 
-1. **B2 自然日写行校准与跨日验证**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`（含主键/二级索引与账本自身）；**跨日测试：28 日创建租约、29 日心跳与终态，断言 29 日写行全部计入 `d1_write_ledger[2026-12-29]`；终态余量测试：3 个活跃租约时非终态账本最多到 49,979，3 个 T-FINAL 各写 7 行后恰为 50,000 不越界；T-ACQUIRE 守卫断言包含新建租约的 `+1` 份余量**；**UTC 午夜边界测试：T-ENTRY 在 23:59:59 固定 `?lease_day`，T-ACQUIRE 在 00:00:01 执行仍使用同一 `?lease_day`，而 `?write_day` 为新日，断言 `budget_state[旧日]` 与 `d1_write_ledger[新日]` 各自正确更新且租约建立成功**；配置下调边界测试：`MAX=100, active=0, new_budget=102` 必须整批回滚（显式 `+4`）；管理员配置更新断言 `meta.rows_written <= 4` 且 `+4`；用户 HEAD W=14；管理端 Release 单事务 1 条；Tier C/清理不超 §5.5 上限；配置下调并发测试覆盖所有 ledger 日与有活跃租约的预占日。
+1. **B2 自然日写行校准与跨日验证**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`（含主键/二级索引与账本自身）；**跨日测试：28 日创建租约、29 日心跳与终态，断言 29 日写行全部计入 `d1_write_ledger[2026-12-29]`；终态余量测试：3 个活跃租约时非终态账本最多到 49,979，3 个 T-FINAL 各写 7 行后恰为 50,000 不越界；T-ACQUIRE 守卫断言包含新建租约的 `+1` 份余量**；**UTC 午夜边界测试：T-ENTRY 在 23:59:59 固定 `?lease_day`，T-ACQUIRE 在 00:00:01 执行仍使用同一 `?lease_day`，而 `?write_day` 为新日，断言 `budget_state[旧日]` 与 `d1_write_ledger[新日]` 各自正确更新且租约建立成功**；配置下调边界测试：`当前日=100, active=0, new_budget=102` 必须整批回滚（显式 `+4`）；且历史某日 `48,000`、当前日 `1,000`、下调至 `20,000` 必须允许通过（不使用历史 MAX）；管理员配置更新断言 `meta.rows_written <= 4` 且 `+4`；用户 HEAD W=14；管理端 Release 单事务 1 条；Tier C/清理不超 §5.5 上限；配置下调并发测试覆盖所有 ledger 日与有活跃租约的预占日。
 2. **T-ENTRY / B1 无空档**：每日首请求创建预算行；**上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2**；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
 3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 14`；0 行/崩溃零部分写入；`d1_write_ledger[?write_day]` `+14`。
 4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_write_ledger[?write_day]` 每次 `+6` 且不超过预算**；完整字段断言（B2 侧 `rows_estimated`，B3 侧 `bytes_out`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
