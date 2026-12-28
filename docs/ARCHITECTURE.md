@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.11（2026-12-28）。基于 v1.10 审查意见修订：修正管理员配置更新事务的 B2 预扣为 `+2`（`budget_state` 1 + `settings` 1），补入 §5.5 写行账本并明确 T-ENTRY 预扣的事务归属边界。
+> 版本 v1.12（2026-12-28）。基于 v1.11 审查意见修订：B2 写行预算从 `budget_state[预占日]` 拆出为独立的 `d1_write_ledger[实际 UTC 写入日]`，使自然日写行上界可证明；B3 字节预算仍按预占日；非终态事务在当日预留 `4 × 活跃租约数` 终态余量，保证跨日终态结算不被 B2 耗尽阻塞。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -15,8 +15,8 @@
 | 存储 | D1 仅存白名单、配置、更新清单、安全计数、聚合统计与限量日志；不逐请求写明细 |
 | 客户端协议 | 版本化公开协议 `v1`，无账号、无永久客户端密钥、无设备注册 |
 | 安全模型 | 仓库白名单 + HMAC 短期范围令牌 + 分层限流 + 约束断言事务状态机 + 保守熔断；**目标是提高滥用成本，不是官方客户端身份认证** |
-| 预算日归属 | **统一按预占日（下载开始 UTC 日）归属**：`5 GiB/天` = 按 UTC 日新增预占的字节预算，跨日下载全部计入开始日；不与实际出站日混用（§5.4） |
-| B2 账本模型 | **单一单调累计 `d1_rows_estimated`**，W 按 §5.5 索引清单逐事务推导；T-ACQUIRE 预付终态 4 行，T-FINAL/T-ZOMBIE 账本 `+0` |
+| 预算日归属 | **B1/B3 按预占日（下载开始 UTC 日）归属**：`5 GiB/天` = 按 UTC 日新增预占的字节预算，跨日下载全部计入开始日；**B2 D1 写行按实际写入日归属**（§5.4） |
+| B2 账本模型 | **按实际 UTC 写入日的独立 `d1_write_ledger[?write_day]` 单调累计完整 W**（含账本自身与索引，W 按 §5.5 逐事务推导）；非终态事务额外预留 `4 × 活跃租约数` 终态余量；B3 字节预算仍按 `budget_state[?lease_day]` 预占日归属 |
 | 字节结算模型 | 正常/断连精确结算；Worker 崩溃时 T-ZOMBIE 按 `heartbeat_window_byte_cap` 最坏计提进 `bytes_out`，保证真实出站 ≤ 内部预算（保守上界，§5.2/§5.9） |
 | 缓存 | `caches.default` 手动缓存，仅缓存完整 200，命中后由平台原生 Range 切片返回 206；缓存是优化项，Release/APK 附件缓存默认关闭 |
 | 故障策略 | 安全检查失败（D1 不可用/过载）→ 拒绝所有新下载与代理请求（fail-closed）；统计失败 → 不影响已获准的流式下载 |
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 十一轮审查落实索引
+### 0.2 十二轮审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -42,6 +42,7 @@
 | v1.8 审查 3 项 | §5.2 T-HEARTBEAT 的 B2 `+3` 预扣与守卫已在完整文档落实（明确标注行号）、§5.9 I1 僵尸尾量运行时联合证明、§5.2 心跳完整字段断言与 CAS、§5.5 T-ENTRY 保守预扣吞吐口径 |
 | v1.9 审查 1 P0 + 2 非阻断 | §5.2 T-ZOMBIE 完整释放 `R` 并计提 `billed`、§5.9 I1/I2/字节预算/配置守卫重新核对、§2.1 澄清 `head_ip_quota` 为 `ip_quota` key 类型、§10 T-UPGRADE 并发测试 |
 | v1.10 审查 1 P0 | §5.5 管理员配置更新事务 B2 预扣 `+1` → `+2`（`budget_state` 1 + `settings` 1），补入账本表并明确 T-ENTRY W=9 归属边界 |
+| v1.11 审查 1 P0 | §2.1 `d1_write_ledger[实际写入日]`、§2.2/§5.2/§5.4/§5.5/§5.9 B2 与 B3 日归属分离，非终态事务预留 `4×活跃租约数` 终态余量 |
 
 ---
 
@@ -160,19 +161,25 @@ CREATE TABLE IF NOT EXISTS settings (
   last_claim_id TEXT                    -- 管理配置事务断言用（非索引列）
 );
 
--- 当前 UTC 日的全局预算单行（text 主键含 1 个主键索引；不含 downloads_paused / circuit_open）
+-- 当前 UTC 日的 B3 预算单行（按预占日；热行无索引；不含 downloads_paused / circuit_open / B2 写行）
 CREATE TABLE IF NOT EXISTS budget_state (
-  day TEXT PRIMARY KEY,                 -- YYYY-MM-DD (UTC)，首次请求由 T-INIT 幂等创建
+  day TEXT PRIMARY KEY,                 -- YYYY-MM-DD (UTC)，按预占日归属 B3，首次请求由 T-ENTRY 幂等创建
   requests INTEGER NOT NULL DEFAULT 0,
   downloads INTEGER NOT NULL DEFAULT 0,
   downloads_active INTEGER NOT NULL DEFAULT 0,
   bytes_out INTEGER NOT NULL DEFAULT 0,
   bytes_reserved INTEGER NOT NULL DEFAULT 0,
-  d1_rows_estimated INTEGER NOT NULL DEFAULT 0, -- 单调累计最坏写行预扣（含活跃租约终态预付 4 行）
   cache_hits INTEGER NOT NULL DEFAULT 0,
   cache_misses INTEGER NOT NULL DEFAULT 0,
   denied INTEGER NOT NULL DEFAULT 0,
   circuit_triggered INTEGER NOT NULL DEFAULT 0,
+  last_claim_id TEXT
+);
+
+-- B2 写行预算单行（按实际 UTC 写入日归属，与 Cloudflare D1 自然日额度口径一致）
+CREATE TABLE IF NOT EXISTS d1_write_ledger (
+  day TEXT PRIMARY KEY,                 -- 实际执行 SQL 写入的 UTC 日
+  rows_estimated INTEGER NOT NULL DEFAULT 0, -- 单调累计最坏写行预扣（含本表自身写入）
   last_claim_id TEXT
 );
 
@@ -265,7 +272,7 @@ CREATE INDEX IF NOT EXISTS idx_access_logs_ts ON access_logs(ts DESC);
 |---|---|---|---|---|
 | **B0 平台请求额度** | 账户级 Workers Free 100,000 请求/天（共享） | 平台硬上限，Worker 无法实时读取 | Dashboard 用量监控 + WAF 前置拦截 | 1027 不可由 Worker 阻止 |
 | **B1 内部 Worker 总请求预算** `worker_daily_request_cap` | 所有**入站**非 `/healthz` 请求 | 硬限制（全局原子） | **每个入站请求在入口事务 T-ENTRY 最前执行 `requests+1`**，早于任何上游预检、缓存查询、Range/304 前置判定；即使上游 502 或前置 416/304 也已计入；**内部上游 HEAD 预检不计 B1**（§2.3） | D1 不可用 → 503 fail-closed |
-| **B2 内部 D1 写行预算** `d1_daily_write_budget` | 本 Worker 全部 D1 写行（含主键/二级索引） | 全局单调累计最坏写行预扣 | 每步 `d1_rows_estimated += W`（§5.5）；终态 `+0`；守卫 `d1_rows_estimated + W <= budget` | 非终态写失败 → 拒绝新写/停流；终态写由预付保障 |
+| **B2 内部 D1 写行预算** `d1_daily_write_budget` | 本 Worker 全部 D1 写行（含主键/二级索引） | 全局单调累计最坏写行预扣，**按实际 UTC 写入日归属 `d1_write_ledger[?write_day]`** | 每个写事务按 §5.5 预扣完整 W（含账本表自身写入）；非终态事务额外预留 `4 × 活跃租约数` 终态余量；终态事务可用当日完整预算 | 非终态写失败 → 拒绝新写/停流；终态写由当日预留余量保障 |
 | **B3 业务下载额度** | 并发、下载次数、字节、IP/令牌配额 | 硬限制（全局原子预占） | §5.1–5.4 断言事务状态机；未知长度支持 T-TOPUP；僵尸尾量最坏计提 | 拒绝新下载，已获准下载继续 |
 
 **统一初始预算（全文一致，非已验证安全阈值）**：`worker_daily_request_cap = 20,000`/天、`d1_daily_write_budget = 50,000` 写行/天（D1 Free 100,000 留 50% 余量）、`daily_byte_cap = 5 GiB`/天（按预占日）、`daily_download_cap = 5,000`/天。上线后按实测复核调整。
@@ -373,253 +380,183 @@ JSON `{ "error": { "code": "...", "message": "...", "retry_after": 60 } }`：`AU
 
 ### 5.2 预算状态转换（全部带 `tx_guard`）
 
-> W 值全部来自 §5.5 索引清单：**T-ENTRY（所有非 `/healthz` 入站请求最前执行）** W∈{3,11,7,4,9}；**T-ACQUIRE（仅下载预占，不再计 requests）** Δ15；T-HEARTBEAT/T-UPGRADE +3；T-FINAL/T-ZOMBIE +0。
+> **两张日账本严格分离**：
+> - `budget_state[?lease_day]`：B1 请求数、B3 下载次数/字节/并发，**按预占日归属**，租约生命周期内始终操作这一行；
+> - `d1_write_ledger[?write_day]`：B2 D1 写行预扣，**按事务实际执行的 UTC 日归属**（`?write_day` 为当前 UTC 日），与 Cloudflare D1 自然日额度口径一致。
+>
+> **统一 B2 写法**：每个写事务生成唯一 `?claim_id`，在同一 `db.batch` 中先执行 `INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING` + `UPDATE d1_write_ledger SET rows_estimated = rows_estimated + ?W, last_claim_id = ?claim_id WHERE day=?write_day AND rows_estimated + ?W (+ 终态余量) <= d1_daily_write_budget`。其中 `?W` 已含这两条账本语句自身的写行（最坏 2+1=3）。**非终态事务加 `4 × 活跃租约数` 的终态余量；终态事务用当日完整预算**（证明见 §5.5）。
 
-**T-ENTRY（入口总请求闸 + T-INIT，每个非 `/healthz` 入站请求最先执行，早于所有上游预检/缓存查询/前置 416 或 304）**：
+**T-ENTRY（入口总请求闸，每个非 `/healthz` 入站请求最先执行，早于所有上游预检/缓存查询/前置 416 或 304；W=6/14/10/7/12）**：
 ```
 claim_id = randomHex(16)
--- 1) 当天预算行幂等初始化
+-- 1) B2 实际写入日账本（含账本表自身 3 行 + budget_state 初始化 2 行 + UPDATE 1 行 + 路径配额）
+INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING
+UPDATE d1_write_ledger
+SET rows_estimated = rows_estimated + ?W, last_claim_id = ?claim_id
+WHERE day = ?write_day
+  AND rows_estimated + ?W + 4 * (SELECT COUNT(*) FROM download_leases WHERE state='active')
+      <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+
+-- 2) B3 预占日预算行初始化 + B1 条件 UPDATE
 INSERT INTO budget_state (day) VALUES (?today) ON CONFLICT(day) DO NOTHING
--- 2) B1 条件 UPDATE：所有入站请求统一在此 requests+1
 UPDATE budget_state
-SET requests = requests + 1,
-    d1_rows_estimated = d1_rows_estimated + ?W,
-    last_claim_id = ?claim_id
+SET requests = requests + 1, last_claim_id = ?claim_id
 WHERE day = ?today
   AND requests < (SELECT worker_daily_request_cap FROM settings WHERE id=1)
-  AND d1_rows_estimated + ?W <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
   AND (SELECT circuit_open FROM settings WHERE id=1) = 0
--- 3) 路径配额写入（以 ?claim_id 守卫；按路径选择）
---    公开读：无额外配额
---    用户 HEAD：head_ip_quota + ip_day + ip_hour + token_quota 四条 UPSERT（过期重置 count=1）
---    授权申请：ip_day + ip_hour 两条 UPSERT（条件含 auth_ip_hour_cap/auth_ip_day_cap）
---    登录：admin 失败计数/锁定/清零 UPDATE
---    管理写：settings/repos/release_manifest 等 ≤3 条业务行（Release 单事务 ≤1 条）
+
+-- 3) 路径配额写入（?claim_id 守卫；用户 HEAD 四条 UPSERT：ip_quota head key + ip_day + ip_hour + token_quota）
 -- 4) 断言
 INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM budget_state WHERE day=?today AND last_claim_id=?claim_id)
+  EXISTS (SELECT 1 FROM d1_write_ledger WHERE day=?write_day AND last_claim_id=?claim_id)
+  AND EXISTS (SELECT 1 FROM budget_state WHERE day=?today AND last_claim_id=?claim_id)
   AND <路径配额写入断言：对应配额行 last_claim_id=?claim_id>
 )
 ```
-`W`：公开读与 GET 下载入口 **3**、用户 HEAD **11**（3 + 2×4）、授权 **7**、登录 **4**、管理写 **9**。T-ENTRY 失败（429/503）立即拒绝，不发起任何上游请求。
+`?W`：公开读与 GET 下载入口 **6**、用户 HEAD **14**（6 + 2×4）、授权 **10**、登录 **7**、管理写 **12**。T-ENTRY 失败（429/503）立即拒绝，不发起任何上游请求。
+**命名澄清**：全文「head_ip_quota」**不是独立表**，而是 `ip_quota` 中 `<hour>|head|<ip>` 的 key 类型；Schema 仅一张 `ip_quota` 表。用户 HEAD 四条 UPSERT 均带 `expires_at <= ?now THEN 1 ELSE count + 1` 与 `last_claim_id = ?claim_id`。
 
-**命名澄清**：全文出现的「head_ip_quota」**不是独立表**，而是 `ip_quota` 表中 key 为 `<hour>|head|<ip>` 的一条配额记录；Schema 仅有一张 `ip_quota` 表（§2.1），写行账本按同一张表计算。
-
-**用户 HEAD 的四条配额 UPSERT（完整口径，均在 T-ENTRY 同一事务内，?claim_id 守卫）**：`ip_quota` 的 head key（`<hour>|head|<ip>`，条件 `head_ip_hour_cap`）、`ip_quota` 日 key、`ip_quota` 小时 key、`token_quota`，全部带 `expires_at <= ?now THEN 1 ELSE count + 1` 与 `last_claim_id = ?claim_id`；断言逐条检查 `COALESCE((SELECT last_claim_id ...),'') = ?claim_id`。
-
-**T-ACQUIRE（仅 GET 下载 / Git 会话的下载预占；B1 已在 T-ENTRY 计入，本事务不再加 requests）**：
+**T-ACQUIRE（仅 GET 下载 / Git 会话预占；W=14，无终态预付；B1 已在 T-ENTRY 计入）**：
 ```
 claim_id = randomHex(16)
--- 1) 唯一权威条件（不再 INSERT budget_state、不再 requests+1、不再 requests < cap）
+-- 1) B2 实际写入日账本（3 + budget_state[lease_day] 1 + lease INSERT 4 + 三条配额 6 = 14）
+INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING
+UPDATE d1_write_ledger
+SET rows_estimated = rows_estimated + 14, last_claim_id = ?claim_id
+WHERE day = ?write_day
+  AND rows_estimated + 14 + 4 * (SELECT COUNT(*) FROM download_leases WHERE state='active')
+      <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+
+-- 2) B3 预占日权威条件（不再 requests+1、不再持有 B2 字段）
 UPDATE budget_state
 SET downloads = downloads + 1, downloads_active = downloads_active + 1,
-    bytes_reserved = bytes_reserved + ?reserve_bytes,
-    d1_rows_estimated = d1_rows_estimated + 15,  -- 本事务最坏 11 + 本租约终态预付 4
-    last_claim_id = ?claim_id
-WHERE day = ?today
+    bytes_reserved = bytes_reserved + ?reserve_bytes, last_claim_id = ?claim_id
+WHERE day = ?lease_day
   AND downloads < (SELECT daily_download_cap FROM settings WHERE id=1)
   AND downloads_active < (SELECT max_concurrent_downloads FROM settings WHERE id=1)
   AND bytes_reserved + bytes_out + ?reserve_bytes <= (SELECT daily_byte_cap FROM settings WHERE id=1)
-  AND d1_rows_estimated + 15 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
   AND (SELECT downloads_paused FROM settings WHERE id=1) = 0
   AND (SELECT circuit_open FROM settings WHERE id=1) = 0
   AND COALESCE((SELECT count FROM ip_quota WHERE key=?ip_day AND expires_at>?now),0) < (SELECT per_ip_day_cap FROM settings WHERE id=1)
   AND COALESCE((SELECT count FROM ip_quota WHERE key=?ip_hour AND expires_at>?now),0) < (SELECT per_ip_hour_cap FROM settings WHERE id=1)
   AND COALESCE((SELECT count FROM token_quota WHERE jti=?jti AND expires_at>?now),0) < (SELECT per_token_day_cap FROM settings WHERE id=1)
 
--- 2) 租约创建（claim_id 守卫）
-INSERT INTO download_leases (lease_id, day, ip, scope, reserved_bytes, content_length, state,
-                             lease_version, started_at, heartbeat_at, last_claim_id)
-SELECT ?, ?today, ?, ?, ?reserve_bytes, ?, 'active', 0, ?, ?, ?claim_id
-WHERE (SELECT last_claim_id FROM budget_state WHERE day=?today) = ?claim_id
--- 3) IP 日计数 UPSERT（过期重置 count=1；claim_id 守卫）
-INSERT INTO ip_quota (key,count,expires_at,last_claim_id) VALUES (?ip_day,1,?exp_day,?claim_id)
-  ON CONFLICT(key) DO UPDATE SET
-    count = CASE WHEN expires_at <= ?now THEN 1 ELSE count + 1 END,
-    expires_at = CASE WHEN expires_at <= ?now THEN ?exp_day ELSE expires_at END,
-    last_claim_id = ?claim_id
-  WHERE (SELECT last_claim_id FROM budget_state WHERE day=?today) = ?claim_id
--- 4) IP 小时计数 UPSERT（独立 key，过期重置；claim_id 守卫）
-INSERT INTO ip_quota (key,count,expires_at,last_claim_id) VALUES (?ip_hour,1,?exp_hour,?claim_id)
-  ON CONFLICT(key) DO UPDATE SET
-    count = CASE WHEN expires_at <= ?now THEN 1 ELSE count + 1 END,
-    expires_at = CASE WHEN expires_at <= ?now THEN ?exp_hour ELSE expires_at END,
-    last_claim_id = ?claim_id
-  WHERE (SELECT last_claim_id FROM budget_state WHERE day=?today) = ?claim_id
--- 5) 令牌计数 UPSERT（过期重置；claim_id 守卫）
-INSERT INTO token_quota (jti,count,scope,expires_at,last_claim_id) VALUES (?jti,1,?scope,?exp_tok,?claim_id)
-  ON CONFLICT(jti) DO UPDATE SET
-    count = CASE WHEN expires_at <= ?now THEN 1 ELSE count + 1 END,
-    expires_at = CASE WHEN expires_at <= ?now THEN ?exp_tok ELSE expires_at END,
-    last_claim_id = ?claim_id
-  WHERE (SELECT last_claim_id FROM budget_state WHERE day=?today) = ?claim_id
--- 6) 断言：租约存在 + 三条配额行 last_claim_id 均为 ?claim_id
+-- 3) 租约创建（day=?lease_day，claim_id 守卫）
+-- 4/5/6) IP 日 / IP 小时 / 令牌三条 UPSERT（过期重置 count=1；claim_id 守卫，同前）
+-- 7) 断言：d1_write_ledger、租约、三条配额行均带 ?claim_id
 INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND last_claim_id=?claim_id AND state='active')
+  EXISTS (SELECT 1 FROM d1_write_ledger WHERE day=?write_day AND last_claim_id=?claim_id)
+  AND EXISTS (SELECT 1 FROM budget_state WHERE day=?lease_day AND last_claim_id=?claim_id)
+  AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND last_claim_id=?claim_id AND state='active')
   AND COALESCE((SELECT last_claim_id FROM ip_quota WHERE key=?ip_day),'') = ?claim_id
   AND COALESCE((SELECT last_claim_id FROM ip_quota WHERE key=?ip_hour),'') = ?claim_id
   AND COALESCE((SELECT last_claim_id FROM token_quota WHERE jti=?jti),'') = ?claim_id
 )
 ```
 
-**T-HEARTBEAT（零增量安全 CAS + claim 幂等 + 增量结算 + T-TOPUP + 熔断）**：
-- 每次心跳生成唯一 `txn_claim_id`，携带 `?base_accounted_bytes`、`?base_reserved_bytes`、`?base_total_accounted_bytes`、`?pre_bytes_out`、`?pre_d1_rows_estimated`、`?base_lease_version`（= 上次确认心跳后读取的租约/预算值）与 `?delta`（可为 0）。
-- **三重旧状态唯一性**：`last_claim_id != ?txn_claim_id`、`accounted_bytes = ?base_accounted_bytes`、`reserved_bytes = ?base_reserved_bytes`、`total_accounted_bytes = ?base_total_accounted_bytes`、**`lease_version = ?base_lease_version`**；每次成功心跳 `lease_version + 1`，即便 `delta = 0` 且 `topup > 0`，并发重复心跳也只能提交一次。
-- **B2 预扣必须落实到 SQL**：T-HEARTBEAT 是新增 3 个写行的非终态事务（budget 1 + lease 2），故第 1 条语句显式 `d1_rows_estimated = d1_rows_estimated + 3` 且 WHERE 校验 `d1_rows_estimated + 3 <= d1_daily_write_budget`；**只有 T-FINAL / T-ZOMBIE 才是 `+0`**（其 4 写行已在 T-ACQUIRE 预付）。
+**T-HEARTBEAT（零增量 CAS + 心跳幂等 + 增量结算 + T-TOPUP + 熔断；W=6）**：
+- 携带 `?base_accounted_bytes`、`?base_reserved_bytes`、`?base_total_accounted_bytes`、`?pre_bytes_out`、`?base_lease_version` 与 `?delta`（可为 0）；CAS 与心跳幂等条件同前。
+- `?lease_day` = 租约预占日（B3），`?write_day` = 当前 UTC 日（B2）；两者可不同，但在**同一事务**中各自原子更新。
 
 ```
-topup = 0
-if ?content_length IS NULL AND lease.reserved_bytes - ?delta < 4 * heartbeat_window_byte_cap:
-    -- 注意：心跳后 total_accounted_bytes += delta 且 reserved_bytes -= delta + topup，
-    --       所以 (total_accounted_bytes + reserved_bytes) 在追加前不变，公式不含 +delta
-    topup = min(unknown_size_reserve,
-                daily_byte_cap - budget_state.bytes_out - budget_state.bytes_reserved,
-                unknown_size_hard_cap - lease.total_accounted_bytes - lease.reserved_bytes)
-    require topup >= 4 * heartbeat_window_byte_cap, else 停流（QUOTA_EXHAUSTED）
-
--- 公共租约条件 P_lease（两条语句完全一致）：
---   lease_id=? AND state='active' AND reserved_bytes >= ?delta
---   AND heartbeat_at >= ?zombie_cutoff
---   AND last_claim_id != ?txn_claim_id
---   AND accounted_bytes = ?base_accounted_bytes
---   AND reserved_bytes = ?base_reserved_bytes
---   AND total_accounted_bytes = ?base_total_accounted_bytes
---   AND lease_version = ?base_lease_version
---   AND (?topup = 0 OR (content_length IS NULL AND ?topup <= (SELECT unknown_size_reserve FROM settings WHERE id=1)))
---   AND (content_length IS NOT NULL
---        OR total_accounted_bytes + ?delta + (reserved_bytes - ?delta + ?topup)
---           <= (SELECT unknown_size_hard_cap FROM settings WHERE id=1))
-
--- 1) 预算转移（严格 >=；含 circuit_open；+3 写行）
-UPDATE budget_state
-SET bytes_reserved = bytes_reserved - ?delta + ?topup, bytes_out = bytes_out + ?delta,
-    d1_rows_estimated = d1_rows_estimated + 3, last_claim_id = ?txn_claim_id
-WHERE day = ?day AND bytes_reserved >= ?delta
-  AND bytes_reserved + bytes_out + ?topup <= (SELECT daily_byte_cap FROM settings WHERE id=1)
-  AND d1_rows_estimated + 3 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+-- 1) B2 实际写入日账本（3 + budget_state[lease_day] 1 + lease 2 = 6；含 circuit_open 熔断）
+INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING
+UPDATE d1_write_ledger
+SET rows_estimated = rows_estimated + 6, last_claim_id = ?txn_claim_id
+WHERE day = ?write_day
+  AND rows_estimated + 6 + 4 * (SELECT COUNT(*) FROM download_leases WHERE state='active')
+      <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
   AND (SELECT circuit_open FROM settings WHERE id=1) = 0   -- 熔断停流；不含 downloads_paused
   AND EXISTS (SELECT 1 FROM download_leases WHERE <P_lease>)
 
--- 2) 租约推进（<P_lease> + 写 last_claim_id + lease_version）
-UPDATE download_leases
-SET heartbeat_at = ?now, accounted_bytes = accounted_bytes + ?delta,
-    reserved_bytes = reserved_bytes - ?delta + ?topup,
-    total_accounted_bytes = total_accounted_bytes + ?delta,
-    lease_version = lease_version + 1, last_claim_id = ?txn_claim_id
-WHERE <P_lease>
+-- 2) B3 预占日字节转移（严格 >=；bytes_reserved + bytes_out + topup <= daily_byte_cap）
+UPDATE budget_state
+SET bytes_reserved = bytes_reserved - ?delta + ?topup,
+    bytes_out = bytes_out + ?delta, last_claim_id = ?txn_claim_id
+WHERE day = ?lease_day AND bytes_reserved >= ?delta
+  AND bytes_reserved + bytes_out + ?topup <= (SELECT daily_byte_cap FROM settings WHERE id=1)
+  AND EXISTS (SELECT 1 FROM download_leases WHERE <P_lease>)
 
--- 3) 断言：预算侧与租约侧关键字段均达到预期（并发安全：bytes_out 与 d1_rows_estimated 单调，用 >=）
+-- 3) 租约推进（<P_lease> + lease_version + last_claim_id）
+-- <P_lease> 含：state='active'、reserved_bytes >= ?delta、heartbeat_at >= ?zombie_cutoff、
+--   last_claim_id != ?txn_claim_id、accounted_bytes/reserved_bytes/total_accounted_bytes 三字段旧值 CAS、
+--   lease_version=?base_lease_version、未知长度硬上限与单次 topup 上限（content_length IS NULL 时）
+
+-- 4) 断言：B2 账本、B3 预算与租约关键字段均达预期
 INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND last_claim_id=?txn_claim_id
-          AND bytes_out >= ?pre_bytes_out + ?delta
-          AND d1_rows_estimated >= ?pre_d1_rows_estimated + 3)
+  EXISTS (SELECT 1 FROM d1_write_ledger WHERE day=?write_day AND last_claim_id=?txn_claim_id
+          AND rows_estimated >= ?pre_rows_estimated + 6)
+  AND EXISTS (SELECT 1 FROM budget_state WHERE day=?lease_day AND last_claim_id=?txn_claim_id
+              AND bytes_out >= ?pre_bytes_out + ?delta)
   AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
-              AND last_claim_id=?txn_claim_id
-              AND lease_version = ?base_lease_version + 1
-              AND accounted_bytes = ?base_accounted_bytes + ?delta
-              AND reserved_bytes = ?base_reserved_bytes - ?delta + ?topup
-              AND total_accounted_bytes = ?base_total_accounted_bytes + ?delta)
+              AND last_claim_id=?txn_claim_id AND lease_version=?base_lease_version + 1
+              AND accounted_bytes=?base_accounted_bytes + ?delta
+              AND reserved_bytes=?base_reserved_bytes - ?delta + ?topup
+              AND total_accounted_bytes=?base_total_accounted_bytes + ?delta)
 )
 ```
-512 MiB 仅 `content_length IS NULL` 生效；同一事件重放、并发重复心跳（含 `delta=0`）仅一笔提交，T-TOPUP 不重复追加；熔断/预算不足 R2 → 停流并 T-FINAL。
+512 MiB 硬上限仅 `content_length IS NULL` 生效；T-TOPUP 公式不含 `+delta`；并发重复心跳（含 `delta=0`）仅一笔提交。
 
-**T-FINAL（正常 / 断连 / 闸门停流 / 后置 416 或 304）**：
+**T-FINAL（正常 / 断连 / 闸门停流 / 后置 416 或 304；终态事务 W=7，使用当日完整预算）**：
 ```
--- 0) 代码层先读 active lease 的 reserved_bytes 作为 ?reserved_remaining；final_delta 来自内存累加器
--- 1) 预算结算（账本 +0：终态 4 写行已在 T-ACQUIRE 预付）
+-- 1) B2 实际写入日账本（3 + budget_state[lease_day] 1 + lease UPDATE 两索引列 3 = 7）
+INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING
+UPDATE d1_write_ledger
+SET rows_estimated = rows_estimated + 7, last_claim_id = ?txn_claim_id
+WHERE day = ?write_day
+  AND rows_estimated + 7 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+  AND (SELECT circuit_open FROM settings WHERE id=1) = 0   -- 熔断时由 T-ZOMBIE 兜底释放
+
+-- 2) B3 预占日字节结算
 UPDATE budget_state
 SET bytes_reserved = bytes_reserved - ?reserved_remaining, bytes_out = bytes_out + ?final_delta,
-    downloads_active = downloads_active - 1, d1_rows_estimated = d1_rows_estimated,
-    last_claim_id = ?txn_claim_id
-WHERE day = ?day
-  AND ?final_delta <= ?reserved_remaining            -- SQL 内强制单租约最终字节约束
-  AND bytes_reserved >= ?reserved_remaining
-  AND downloads_active >= 1
+    downloads_active = downloads_active - 1, last_claim_id = ?txn_claim_id
+WHERE day = ?lease_day
+  AND ?final_delta <= ?reserved_remaining
+  AND bytes_reserved >= ?reserved_remaining AND downloads_active >= 1
   AND bytes_out + ?final_delta <= (SELECT daily_byte_cap FROM settings WHERE id=1)
   AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
               AND reserved_bytes = ?reserved_remaining)
 
--- 2) 租约终结（同时修改 state 与 heartbeat_at 两个索引列 → 实际 4 写行）
-UPDATE download_leases SET state='settled', heartbeat_at=?now,
-                           lease_version = lease_version + 1, last_claim_id=?txn_claim_id
-WHERE lease_id=? AND state='active' AND reserved_bytes = ?reserved_remaining
-
--- 3) 断言
-INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND last_claim_id=?txn_claim_id)
-  AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='settled'
-              AND last_claim_id=?txn_claim_id)
-)
+-- 3) 租约终结 + 断言（d1_write_ledger / budget_state / download_leases 三处 last_claim_id）
 ```
-幂等与重试：重复调用因 `state='active'` 失效 → `tx_guard` 回滚零写入；调用方捕获后先重读租约：`settled` → 幂等成功；`expired` → 409；`active` → 用当前 `reserved_bytes` 与累加器重算参数，以同一 `txn_claim_id` 提交一次；仍失败 503，由僵尸清理兜底。
 
-**T-ZOMBIE（崩溃尾量 SQL 强制最坏计提 + 完整释放租约预占）**：
-- 设 `R = ?reserved_bytes` 为租约当前剩余预占，`W = heartbeat_window_byte_cap`，`billed = MIN(R, W)` 为最坏未结算尾量。
-- **完整释放语义**：从 `bytes_reserved` 扣除**全部 `R`**（不是 `R − billed`），同时把 `billed` 计入 `bytes_out`；真正归还的预算为 `R − billed`，净占用下降 `R − billed`。这样 `bytes_reserved` 始终等于活跃租约 `reserved_bytes` 之和（I2），且 `billed` 不会同时残留在 `bytes_reserved` 与 `bytes_out`（不重复占用）。
+**T-ZOMBIE（崩溃尾量最坏计提 + 完整释放 R；终态事务 W=6）**：
 ```
--- 1) 预算结算：完整释放 R，计提 billed（账本 +0：终态 4 写行已在 T-ACQUIRE 预付）
+-- 1) B2 实际写入日账本（3 + budget_state[lease_day] 1 + lease UPDATE state 一索引列 2 = 6）
+INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING
+UPDATE d1_write_ledger SET rows_estimated = rows_estimated + 6, last_claim_id = ?txn_claim_id
+WHERE day = ?write_day AND rows_estimated + 6 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+
+-- 2) B3 预占日结算：完整释放 R，计提 billed = MIN(R, heartbeat_window_byte_cap)
 UPDATE budget_state
 SET bytes_reserved = bytes_reserved - ?reserved_bytes, bytes_out = bytes_out + ?billed,
-    downloads_active = downloads_active - 1, d1_rows_estimated = d1_rows_estimated,
-    last_claim_id = ?txn_claim_id
-WHERE day = ?day
+    downloads_active = downloads_active - 1, last_claim_id = ?txn_claim_id
+WHERE day = ?lease_day
   AND bytes_reserved >= ?reserved_bytes AND downloads_active >= 1
   AND bytes_out + ?billed <= (SELECT daily_byte_cap FROM settings WHERE id=1)
   AND ?billed = MIN(?reserved_bytes, (SELECT heartbeat_window_byte_cap FROM settings WHERE id=1))
   AND ?billed <= ?reserved_bytes
   AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
               AND heartbeat_at < ?zombie_cutoff AND reserved_bytes = ?reserved_bytes)
--- 2) 租约标记 expired（不写 heartbeat_at → 实际 3 写行 ≤ 预付 4）
-UPDATE download_leases SET state='expired', lease_version = lease_version + 1, last_claim_id=?txn_claim_id
-WHERE lease_id=? AND state='active' AND heartbeat_at < ?zombie_cutoff AND reserved_bytes = ?reserved_bytes
--- 3) 断言
-INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND last_claim_id=?txn_claim_id)
-  AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='expired'
-              AND last_claim_id=?txn_claim_id)
-)
+-- 3) 租约标记 expired + 断言（同上三处 last_claim_id）
 ```
 
-**T-UPGRADE（Range 预期 206 但上游忽略 Range 返回 200，在任何响应体字节写出之前执行，完整 SQL）**：
+**T-UPGRADE（Range 预期 206 但上游忽略 Range 返回 200，0 响应体字节前完成；W=6）**：
 ```
--- grow = ?full_length - ?reserve_range > 0；?full_length 来自 HEAD
--- 1) 预算扩容
-UPDATE budget_state
-SET bytes_reserved = bytes_reserved + ?grow,
-    d1_rows_estimated = d1_rows_estimated + 3,
-    last_claim_id = ?txn_claim_id
-WHERE day = ?day
-  AND bytes_reserved + bytes_out + ?grow <= (SELECT daily_byte_cap FROM settings WHERE id=1)
-  AND d1_rows_estimated + 3 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
-  AND (SELECT circuit_open FROM settings WHERE id=1) = 0
-  AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
-              AND heartbeat_at >= ?zombie_cutoff AND reserved_bytes = ?reserve_range
-              AND content_length = ?full_length)
-
--- 2) 租约扩容（同谓词 + claim 守卫）
-UPDATE download_leases
-SET reserved_bytes = reserved_bytes + ?grow, content_length = ?full_length,
-    heartbeat_at = ?now, lease_version = lease_version + 1, last_claim_id = ?txn_claim_id
-WHERE lease_id=? AND state='active' AND heartbeat_at >= ?zombie_cutoff
-  AND reserved_bytes = ?reserve_range AND content_length = ?full_length
-  AND (SELECT last_claim_id FROM budget_state WHERE day=?day) = ?txn_claim_id
-
--- 3) 断言
-INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND last_claim_id=?txn_claim_id)
-  AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
-              AND reserved_bytes = ?reserve_range + ?grow AND content_length = ?full_length
-              AND last_claim_id = ?txn_claim_id)
-)
+-- 1) B2 实际写入日账本（3 + budget_state[lease_day] 1 + lease 2 = 6）
+--    守卫：rows_estimated + 6 + 4×active_leases <= d1_daily_write_budget、circuit_open=0、EXISTS(active lease 旧预占与 content_length)
+-- 2) B3 预占日扩容：bytes_reserved += grow
+-- 3) 租约扩容 + 断言（三表 last_claim_id）；R2 → 取消上游流，不输出响应体
 ```
-R2 → 整批回滚 → 取消上游流、返回 429/503，**不输出任何响应体字节**。
 
-**T-B2-RESERVE（Tier C / 清理统一 B2 预留，与后续写同事务）**：
+**T-B2-RESERVE（Tier C / 清理实际写入日预扣，与后续写同事务）**：
 ```
-1) UPDATE budget_state SET d1_rows_estimated = d1_rows_estimated + ?W_plan, last_claim_id = ?txn_claim_id
-   WHERE day=?today AND d1_rows_estimated + ?W_plan <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
-2) 后续 Tier C / 清理语句（同事务）
-3) tx_guard 断言 budget_state.last_claim_id=?txn_claim_id
+1) INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING
+2) UPDATE d1_write_ledger SET rows_estimated = rows_estimated + ?W_plan, last_claim_id = ?claim_id
+   WHERE day=?write_day AND rows_estimated + ?W_plan + 4*(SELECT COUNT(*) FROM download_leases WHERE state='active')
+         <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+3) 后续 Tier C / 清理语句 + tx_guard 断言 d1_write_ledger.last_claim_id=?claim_id
 ```
 批次上限与 W_plan 推导见 §5.5；不退款（只高估不低估）。
 
@@ -630,11 +567,16 @@ R2 → 整批回滚 → 取消上游流、返回 429/503，**不输出任何响�
 - 后置 304/416（资源变化）→ T-FINAL（`final_delta=0`）释放并计一次下载请求；
 - 流程：**T-ENTRY（B1 入站计数，最前执行，早于一切上游/缓存/前置判定）** → 安全前置 → 缓存优先取 `full_length`（跳过 HEAD）或受限内部 HEAD 预检 → `normalizeRange`/304 前置 → T-ACQUIRE → 缓存 `cache.match()` 切片或 GET 流式。
 
-### 5.4 UTC 日归属与权衡说明
+### 5.4 UTC 日归属：B3 按预占日、B2 按实际写入日
 
-**统一口径：按预占日（下载开始 UTC 日）归属**；一次下载全程只操作 `budget_state[预占日]` 一行；跨日下载全部计入开始日，新日由 T-INIT 独立建行。与「严格自然日实出」不同，仪表盘与 `docs/CONFIGURATION.md` 标注「按预占日统计」；收益是无跨日多事务工作流。清理只删除 `day < today - 90 AND downloads_active = 0 AND NOT EXISTS (active lease for that day)` 的行。
+| 预算 | 日归属 | 表 | 理由 |
+|---|---|---|---|
+| **B1 请求 / B3 下载次数与字节 / 并发** | **预占日（下载开始 UTC 日）** | `budget_state[?lease_day]` | 字节预算为「按 UTC 日新增预占」口径；一次下载全程只操作开始日这一行，跨日下载全部计入开始日，无跨日多事务工作流；仪表盘与 `docs/CONFIGURATION.md` 标注「按预占日统计」 |
+| **B2 D1 写行** | **实际 UTC 写入日** | `d1_write_ledger[?write_day]` | Cloudflare D1 每日写行额度按**实际写入发生的自然日**消耗；跨日心跳、终态结算的业务写行必须计入当日账本，才能证明任意自然日实际写行不超过内部预算 |
 
-### 5.5 B2 写行成本账本（按 D1 官方 `rows_written` 含索引口径逐项推导）
+两个日账本在**同一个 `db.batch()` 事务**中分别原子更新，互不干扰：`?lease_day` 来自租约 `day`，`?write_day` 为事务执行时的当前 UTC 日。清理：`budget_state` 只删 `day < today - 90 AND downloads_active = 0 AND NOT EXISTS (active lease for that day)`；`d1_write_ledger` 保留 90 天。
+
+### 5.5 B2 写行成本账本（按实际写入日 + D1 官方含索引口径逐项推导）
 
 **官方依据**：Cloudflare D1 Pricing §6「Indexes will add an additional written row when writes include the indexed column」；Use Indexes「`INTEGER PRIMARY KEY` / ROWID 不需要额外索引」；API 文档「`rows_written`: Number of rows written during the SQL query execution, including indices」。来源：
 - https://developers.cloudflare.com/d1/platform/pricing/
@@ -650,6 +592,7 @@ R2 → 整批回滚 → 取消上游流、返回 429/503，**不输出任何响�
 | `repos` | 0 | 1（`UNIQUE(owner,repo)`） | 2 | 1 | — | — | 2 |
 | `release_manifest` | 0 | 1（`UNIQUE(owner,repo,channel)`） | 2 | 1 | — | — | 2 |
 | `budget_state` | 1（`day TEXT PK`） | 0 | 2 | 1 | — | — | 2 |
+| `d1_write_ledger` | 1（`day TEXT PK`） | 0 | 2 | 1 | — | — | 2 |
 | `tx_guard` | 0 | 0 | 0（成功时插入 0 行） | — | — | — | — |
 | `ip_quota` | 1（`key TEXT PK`） | 0 | 2 | 1 | — | — | 2 |
 | `token_quota` | 1（`jti TEXT PK`） | 0 | 2 | 1 | — | — | 2 |
@@ -657,70 +600,77 @@ R2 → 整批回滚 → 取消上游流、返回 429/503，**不输出任何响�
 | `repo_daily_stats` | 1（复合 TEXT PK） | 0 | 2 | 1 | — | — | 2 |
 | `access_logs` | 0（INTEGER PK） | 1（`ts`） | 2 | 1 | — | — | 2 |
 
-UPSERT 最坏路径 = INSERT 新行（≥ UPDATE 旧行）。`lease_version`、`last_claim_id`、`reserved_bytes`、`accounted_bytes` 均非索引列，不产生额外索引写行。
+UPSERT 最坏路径 = INSERT 新行（≥ UPDATE 旧行）。`lease_version`、`last_claim_id` 等非索引列不产生额外写行。
 
-**数学模型（单一累计、无重复预扣）**：
-- `d1_rows_estimated` = 单调累计最坏写行预扣；**每事务 Δ ≥ 该事务实际 `meta.rows_written`（含索引）**；
-- **T-ENTRY 一次性 `+W`（按路径 3/11/7/4/9）**，包含当天 `budget_state` 首次初始化与路径配额写入；
-- **T-ACQUIRE 一次性 `+15`**（本事务最坏 11 + 本租约终态预付 4）；**T-FINAL/T-ZOMBIE `+0`**；
-- 统一守卫 `d1_rows_estimated + W <= d1_daily_write_budget`；
-- **守恒证明**：`实际已写行 A ≤ d1_rows_estimated ≤ budget`，每个活跃租约的终态 4 行已计入 `d1_rows_estimated` 而未计入 `A`，故 `budget − A ≥ 活跃租约未付终态写行`，即使新写全停也能完成所有终态结算。
+**核心模型（每个事务按实际写入日预扣完整 W，含账本自身）**：
+- 每个事务的 `?W` = `d1_write_ledger` INSERT（最坏 2）+ `d1_write_ledger` UPDATE（1）+ 本事务所有业务写行；
+- `d1_write_ledger[?write_day].rows_estimated` 单调累计且 `每行 Δ ≥ 该事务实际 meta.rows_written`；
+- **非终态事务守卫**：`rows_estimated + ?W + 4 × active_leases <= d1_daily_write_budget`，其中 `active_leases = COUNT(download_leases WHERE state='active')` 为全局活跃租约数；
+- **终态事务守卫**（T-FINAL/T-ZOMBIE）：`rows_estimated + ?W <= d1_daily_write_budget`，可用当日完整预算。
 
-| 事务 | 逐项写行（按索引清单） | 最坏实际 | 账本 Δ`d1_rows_estimated` |
+**自然日 B2 守恒证明（I4）**：设任意 UTC 日 D、任意时刻：
+1. 非终态事务只写入 `rows_estimated_nonterminal(D) + 4×active_leases <= budget`；
+2. 所有活跃租约若**全部**在 D 日执行终态，最多再写入 `4×active_leases <= budget − rows_estimated_nonterminal(D)`；
+3. 故 D 日的 `rows_estimated(D) <= budget`，且实际写行 `A(D) <= rows_estimated(D) <= budget`。
+即使跨日活跃租约在次日集中终态，其写行计入**次日** `d1_write_ledger`，并已被次日非终态事务预留的余量覆盖，**不会突破次日的内部 B2 预算**；也不需要按预占日预付终态成本。
+
+| 事务 | 逐项写行（按实际写入日） | 最坏实际 | `d1_write_ledger[?write_day]` 预扣 |
 |---|---|---|---|
-| T-ENTRY 公开读 / GET 下载入口 | budget INSERT 2 + UPDATE 1 | 3 | **+3** |
-| T-ENTRY 用户 HEAD | 3 + head_ip_quota INSERT 2 + ip_day 2 + ip_hour 2 + token 2 | 11 | **+11** |
-| T-ENTRY 授权申请 | 3 + ip_day INSERT 2 + ip_hour INSERT 2 | 7 | **+7** |
-| T-ENTRY 登录 | 3 + admin UPDATE 1 | 4 | **+4** |
-| T-ENTRY 管理写 | 3 + ≤3 业务行 INSERT（每行 ≤2） | 9 | **+9** |
-| T-ACQUIRE（仅下载预占） | budget UPDATE 1 + lease INSERT 4 + ip_day INSERT 2 + ip_hour INSERT 2 + token INSERT 2 = 11；+终态预付 4 | 11 | **+15** |
-| T-HEARTBEAT（含 T-TOPUP） | budget UPDATE 1 + lease UPDATE(`heartbeat_at`) 2 | 3 | **+3** |
-| T-UPGRADE | budget UPDATE 1 + lease UPDATE(`heartbeat_at`) 2 | 3 | **+3** |
-| T-FINAL | budget UPDATE 1 + lease UPDATE(`heartbeat_at`+`state`) 3 | 4 | **+0**（预付 4） |
-| T-ZOMBIE | budget UPDATE 1 + lease UPDATE(`state`) 2 | 3 | **+0**（≤ 预付 4） |
-| Tier C 聚合刷新 | T-B2-RESERVE 预算 UPDATE 1 + ≤1 `repo_daily_stats` UPSERT 2 + ≤2 `access_logs` INSERT 2×2=4 | 7 | **+7 / 批** |
-| 清理任务 | T-B2-RESERVE 预算 UPDATE 1 + ≤100 删除行 × 最坏每行 4（lease DELETE 上限） | ≤401 | **+min(401, 1+4×删除行数)** |
-| 管理员配置更新（T-ENTRY 之后的独立事务） | budget_state UPDATE 1 + settings UPDATE 1 | 2 | **+2** |
+| T-ENTRY 公开读 / GET 下载入口 | 账本 2+1 + budget_state INSERT 2 + UPDATE 1 | 6 | **+6** |
+| T-ENTRY 用户 HEAD | 6 + ip_quota(head key) 2 + ip_day 2 + ip_hour 2 + token 2 | 14 | **+14** |
+| T-ENTRY 授权申请 | 6 + ip_day 2 + ip_hour 2 | 10 | **+10** |
+| T-ENTRY 登录 | 6 + admin UPDATE 1 | 7 | **+7** |
+| T-ENTRY 管理写 | 6 + ≤3 业务行 INSERT（每行 ≤2） | 12 | **+12** |
+| T-ACQUIRE（仅下载预占） | 账本 3 + budget_state[lease_day] UPDATE 1 + lease INSERT 4 + 三条配额 6 | 14 | **+14** |
+| T-HEARTBEAT（含 T-TOPUP） | 账本 3 + budget_state[lease_day] UPDATE 1 + lease UPDATE(`heartbeat_at`) 2 | 6 | **+6** |
+| T-UPGRADE | 账本 3 + budget_state[lease_day] UPDATE 1 + lease UPDATE(`heartbeat_at`) 2 | 6 | **+6** |
+| T-FINAL（终态） | 账本 3 + budget_state[lease_day] UPDATE 1 + lease UPDATE(`heartbeat_at`+`state`) 3 | 7 | **+7**（终态守卫） |
+| T-ZOMBIE（终态） | 账本 3 + budget_state[lease_day] UPDATE 1 + lease UPDATE(`state`) 2 | 6 | **+6**（终态守卫） |
+| Tier C 聚合刷新 | 账本 3 + ≤1 `repo_daily_stats` UPSERT 2 + ≤2 `access_logs` INSERT 4 | 9 | **+9 / 批** |
+| 清理任务 | 账本 3 + ≤100 删除行 × 最坏每行 4 | ≤403 | **+min(403, 3+4×删除行数)** |
+| 管理员配置更新（T-ENTRY 之后独立事务） | 账本 3 + settings UPDATE 1 | 4 | **+4** |
 
-**事务归属边界**：T-ENTRY 的 `W=9` 只覆盖 T-ENTRY 自身事务内的写行（含当日 `budget_state` 初始化与 ≤3 条业务行）；**T-ENTRY 之后每个独立事务（配置更新、T-ACQUIRE、T-HEARTBEAT、T-UPGRADE、T-B2-RESERVE）都必须在自己的事务中按上表独立预扣完整 W**，不得假定 T-ENTRY 的预扣可再次覆盖后续事务。每个事务的 `Δd1_rows_estimated` = 该事务自身「预算行 1 + 业务写行」，终态事务例外（由 T-ACQUIRE 预付）。
+**事务归属边界**：T-ENTRY 的 W 只覆盖 T-ENTRY 自身写入；**其后每个独立事务都在自己的事务内按上表向 `d1_write_ledger[?write_day]` 独立预扣完整 W**，不得跨事务复用。
 
-**每次 GET 下载完整生命周期账本**：T-ENTRY `+3` + T-ACQUIRE `+15` + 每次心跳 `+3` + T-FINAL `+0`；B1 只计一次（T-ENTRY），`downloads` 只计一次（T-ACQUIRE）。
+**每次 GET 下载完整账本（假设心跳与终态均发生在同一写入日）**：T-ENTRY `+6` + T-ACQUIRE `+14` + 每次心跳 `+6` + T-FINAL `+7`；跨日时心跳与终态写行自动计入各自实际写入日的账本。
 
-**T-ENTRY 保守预扣的吞吐口径（有意接受）**：公开读/GET 入口统一按 `W=3` 预扣（含当日首次 `budget_state` 行创建 2 行的最坏余量），即使当日预算行已存在、实际仅写 1 行也不退款。因此在 `d1_daily_write_budget = 50,000` 默认下，纯公开读的有效上限约为 `50,000 / 3 ≈ 16,666` 次/天，低于 B1 标称 `20,000` 次/天；下载请求因 T-ACQUIRE `+15` 会更快消耗 B2。**这是有意选择的「以保守预扣换安全」策略，B1 20,000 是上限而非承诺吞吐**；管理员可在面板上调高 `d1_daily_write_budget`（或升级 Workers Paid）以提升吞吐，但内部预算须留足余量、不得逼近平台 100,000 写行/天硬上限。
+**T-ENTRY 保守预扣的吞吐口径（有意接受）**：公开读/GET 入口统一按 `W=6` 预扣（含当日 `d1_write_ledger` 与 `budget_state` 首次创建的最坏余量），不退款；默认 `d1_daily_write_budget = 50,000` 下纯公开读有效上限约 `50,000 / 6 ≈ 8,333` 次/天，**B1 20,000 是上限而非承诺吞吐**；管理员可调高内部预算或升级 Paid，但须留足余量、不得逼近平台 100,000 写行/天硬上限。
 
-**管理端 Release 写入批次边界**：`POST /admin/releases/import` 只调用 `api.github.com` 返回候选列表，**不写 D1**；保存 `POST /admin/releases` **单事务最多写入 1 条 `release_manifest`**（INSERT 2 或 UPDATE 1），受 T-ENTRY 管理写 `W=9`（≤3 业务行 × 2）覆盖。批量导入多条必须拆成多次单条请求，各自独立预扣 B2；禁止单事务多条 manifest 写入。
+**管理端 Release 写入批次边界**：`POST /admin/releases/import` 只返回候选不写库；`POST /admin/releases` 单事务最多写 1 条 `release_manifest`，受 T-ENTRY 管理写 `W=12` 覆盖；多条保存须拆成独立请求。
 
-**T-B2-RESERVE 批次边界**：Tier C 单批最多 1 条仓库聚合 + 2 条访问日志；清理单批最多删除 100 行（跨表合计，每表 LIMIT ≤100）；两者 W_plan 由上述最大批次规模直接推导，不靠估计。
+**T-B2-RESERVE 批次边界**：Tier C 单批 ≤1 仓库聚合 + 2 条日志；清理单批合计 ≤100 删除行；W_plan 由上表直接推导。
 
 **跨日活跃租约的动态配置下调守卫（`POST /admin/settings` 完整事务 + `tx_guard`）**：
 ```
 claim_id = randomHex(16)
--- 1) T-ENTRY 管理写已完成：budget_state 当日行初始化、requests+1、d1_rows_estimated += 9
--- 2) 原子预扣本次配置写（budget_state 1 + settings 1 = 2 写行；不得复用 T-ENTRY 的 W=9）
-UPDATE budget_state
-SET d1_rows_estimated = d1_rows_estimated + 2, last_claim_id = ?claim_id
-WHERE day = ?today AND d1_rows_estimated + 2 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
--- 3) settings 更新（下调守卫覆盖当日与所有仍有活跃租约的历史预算日）
+-- 1) B2 实际写入日账本（3 + settings UPDATE 1 = 4）
+INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING
+UPDATE d1_write_ledger SET rows_estimated = rows_estimated + 4, last_claim_id = ?claim_id
+WHERE day = ?write_day
+  AND rows_estimated + 4 + 4 * (SELECT COUNT(*) FROM download_leases WHERE state='active')
+      <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+-- 2) settings 更新（B3 守卫覆盖当日与所有有活跃租约的预占日；B2 守卫覆盖所有 ledger 日）
 UPDATE settings
 SET ..., updated_at = ?now, last_claim_id = ?claim_id
 WHERE id = 1
   AND COALESCE((SELECT bytes_out + bytes_reserved FROM budget_state WHERE day=?today),0) <= ?new_daily_byte_cap
-  AND COALESCE((SELECT d1_rows_estimated FROM budget_state WHERE day=?today),0) <= ?new_d1_daily_write_budget
+  AND (SELECT COALESCE(MAX(rows_estimated),0) FROM d1_write_ledger)
+      + 4 * (SELECT COUNT(*) FROM download_leases WHERE state='active')
+      <= ?new_d1_daily_write_budget
   AND NOT EXISTS (
     SELECT 1 FROM budget_state b
     WHERE EXISTS (SELECT 1 FROM download_leases l WHERE l.day = b.day AND l.state = 'active')
-      AND (b.bytes_out + b.bytes_reserved > ?new_daily_byte_cap
-           OR b.d1_rows_estimated > ?new_d1_daily_write_budget)
+      AND b.bytes_out + b.bytes_reserved > ?new_daily_byte_cap
   )
--- 4) 断言：settings 更新与预算预扣均生效
+-- 3) 断言：d1_write_ledger 与 settings 均带 ?claim_id
 INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM budget_state WHERE day=?today AND last_claim_id=?claim_id)
+  EXISTS (SELECT 1 FROM d1_write_ledger WHERE day=?write_day AND last_claim_id=?claim_id)
   AND EXISTS (SELECT 1 FROM settings WHERE id=1 AND last_claim_id=?claim_id AND updated_at=?now)
 )
 ```
-失败 409 并返回当前账本参考值。下调 `max_concurrent_downloads` 只阻止新预占，不影响已授权租约的终态结算（其终态 4 行已在所属日 `d1_rows_estimated` 中预付）。**并发顺序**：D1 单库串行写；若并发心跳/终态先提交，其增量已体现在对应日 `budget_state`，配置事务的 `NOT EXISTS` 守卫会读到并拒绝破坏性下调；若配置先提交，新上限已保证 ≥ 各活跃日当前 `bytes_out + bytes_reserved` 与 `d1_rows_estimated`，后续心跳/终态不会因此失败。列入 §10 真实 `workerd` 并发测试。
+失败 409 并返回当前账本参考值。下调 `max_concurrent_downloads` 只阻止新预占，不影响已授权租约的终态结算（终态写行计入实际写入日账本，由当日非终态事务预留的 `4×active_leases` 余量保障）。**并发顺序**：D1 单库串行写；并发心跳/终态先提交则增量化入对应 `d1_write_ledger` 与 `budget_state`，配置事务守卫读到后拒绝破坏性下调；配置先提交则新上限已保证覆盖所有历史 ledger 日与终态余量。列入 §10 真实 `workerd` 并发测试。
 
-**实测校准门禁（开发阶段、不部署生产）**：在真实 `workerd`/D1 上对每个事务分别测试「UPSERT 插入新行」与「UPSERT 更新旧行」两条路径，断言 `meta.rows_written <= Δd1_rows_estimated`；若有任一路径超出，上调该 W 后方可进入发布。这是验证而非猜测。
+**实测校准门禁（开发阶段、不部署生产）**：在真实 `workerd`/D1 上对每个事务分别测「UPSERT 插入新行」与「UPSERT 更新旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`；超出则上调 W 后方可发布。
 
 ### 5.6 Tier A / B / C、公开入口、7429 与撤销延迟
 
@@ -728,7 +678,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 |---|---|---|---|---|
 | Tier A 实时原子 | §5.0–5.5 全部预算转换、配额 | D1 断言事务 | 全局原子 | Fail-closed |
 | Tier B 短窗口快速拒绝 | 入口 `/v1/auth/token`、`/v1/update`、`/v1/download/*`、`/gh/*`（不含 `/healthz`、`/admin/*`）；key=`CF-Connecting-IP`/`jti`；10s/60s 突发 | isolate 内存 LRU（TTL 60s） | 本地近似 | 429；内存满降级仅 Tier A |
-| Tier C 延迟聚合 | 按仓库统计、缓存 HIT/MISS、访问日志（T-B2-RESERVE ≤7/批） | isolate 累加器 → ≤30s 落库 | 最终近似 | 丢弃统计，不影响已获准下载 |
+| Tier C 延迟聚合 | 按仓库统计、缓存 HIT/MISS、访问日志（T-B2-RESERVE ≤9/批） | isolate 累加器 → ≤30s 落库 | 最终近似 | 丢弃统计，不影响已获准下载 |
 
 - `/healthz` 0 D1、200 degraded，WAF 严格限速（10 请求/分钟/IP）；`/v1/status`、`/v1/update` 60/分钟；全站 600/分钟；
 - `settings`/`repos` 缓存 10 秒（最大撤销延迟 10 秒）；D1 故障绝不使用缓存白名单放行；
@@ -745,7 +695,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 ### 5.8 数据生命周期与清理
 
-机会式触发（每 100 请求或管理面板手动，≤3 条 DELETE、合计 ≤100 删除行，`ctx.waitUntil`，经 T-B2-RESERVE 预扣 `1 + 4×删除行数 ≤ 401`）。单 isolate 互斥信号量，多 isolate 由 WHERE 条件幂等；积压行数在仪表盘展示。
+机会式触发（每 100 请求或管理面板手动，≤3 条 DELETE、合计 ≤100 删除行，`ctx.waitUntil`，经 T-B2-RESERVE 向 `d1_write_ledger[?write_day]` 预扣 `3 + 4×删除行数 ≤ 403`）。单 isolate 互斥信号量，多 isolate 由 WHERE 条件幂等；积压行数在仪表盘展示。
 
 | 表 | 保留期限 | 清理方式 |
 |---|---|---|
@@ -767,7 +717,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
   - 因此内部预算不被低估；不宣称活跃期 `bytes_out` 已等于真实出站，也不宣称崩溃场景精确字节。
 - **I2 租约预占一致**：`budget_state[day].bytes_reserved = SUM(download_leases.reserved_bytes WHERE state='active' AND day=该日)`；T-FINAL 释放 `reserved_remaining` 且租约退出 active，T-ZOMBIE **完整释放 `R`** 且租约退出 active，因此两种终态路径均保持 I2（v1.9 的「仅释放 `R − billed`」会残留 `billed` 预占导致 I2 破坏，v1.10 已修正）。
 - **I3 并发名额一致**：`budget_state[day].downloads_active = COUNT(download_leases WHERE state='active' AND day=该日)`。
-- **I4 B2 账本守恒（测试环境按 `meta.rows_written` 验证）**：每事务 `Δd1_rows_estimated ≥ 实际写行（含主键/二级索引）`；T-ENTRY `+W`、T-ACQUIRE `+15`、T-FINAL/T-ZOMBIE `+0`；`d1_rows_estimated <= budget` 恒成立 → `budget − 实际已写行 >= 活跃租约未付终态写行`；跨日活跃租约的配置下调守卫保护旧预算日。
+- **I4 B2 自然日写行守恒（测试环境按 `meta.rows_written` 验证）**：对**任意 UTC 日 D**，`d1_write_ledger[D].rows_estimated` 单调累计该日所有事务的完整 W（含账本表自身与索引），且 `每事务 Δ ≥ 实际 meta.rows_written`、`rows_estimated(D) <= d1_daily_write_budget`。非终态事务额外预留 `4×active_leases` 终态余量，故跨日活跃租约在任意日终态都不会突破当日内部预算；与 B3 预占日账本 `budget_state` 完全分离，不再混用。
 - **I5 心跳零增量幂等**：`last_claim_id`、`accounted_bytes`、`lease_version` 三者共同唯一确定旧状态；`delta = 0` 时并发重复心跳仍仅一笔提交。
 - **I6 配额窗口有效**：过期窗口 UPSERT `count=1`，断言以本事务 `last_claim_id` 为准。
 
@@ -903,13 +853,13 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 对每个事务验证 **R1 / R2 / R3** 并断言 §5.9 I1–I6：
 
-1. **B2 写行校准**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= Δd1_rows_estimated`（含主键/二级索引）；用户 HEAD 断言 W=11 覆盖 ip_quota(head key) + ip_day + ip_hour + token；管理端 Release 导入只返回候选、`POST /admin/releases` 单事务只写 1 条 manifest；**管理员配置更新事务断言 `meta.rows_written <= 2` 且 `d1_rows_estimated` 每次 `+2`（不复用 T-ENTRY 的 W=9）**；Tier C 与清理批次不超 §5.5 上限；管理员下调 `d1_daily_write_budget`/`daily_byte_cap` 的并发测试（当日与所有有活跃租约的历史预算日、与心跳/终态并发交错）均符合守卫。
+1. **B2 自然日写行校准与跨日验证**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`（含主键/二级索引与账本自身）；**跨日测试：28 日创建租约、29 日心跳与终态，断言 29 日写行全部计入 `d1_write_ledger[2026-12-29]`，且 29 日实际写行 ≤ 内部预算**；管理员配置更新断言 `meta.rows_written <= 4` 且 `+4`；用户 HEAD W=14；管理端 Release 单事务 1 条；Tier C/清理不超 §5.5 上限；配置下调并发测试覆盖所有 ledger 日与有活跃租约的预占日。
 2. **T-ENTRY / B1 无空档**：每日首请求创建预算行；**上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2**；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
-3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 15`；0 行/崩溃零部分写入；账本 `+15` 含终态预付 4。
-4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_rows_estimated` 每次 `+3` 且不超过预算**；完整字段断言（budget 侧 `bytes_out`/`d1_rows_estimated`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
+3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 14`；0 行/崩溃零部分写入；`d1_write_ledger[?write_day]` `+14`。
+4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_write_ledger[?write_day]` 每次 `+6` 且不超过预算**；完整字段断言（B2 侧 `rows_estimated`，B3 侧 `bytes_out`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
 5. **熔断**：`circuit_open=1` → R2 停流；`downloads_paused=1` → 已预占继续。
 6. **T-TOPUP / T-UPGRADE / Git**：512 MiB 仅未知长度；公式不含 `+delta`；T-UPGRADE 在 0 响应体字节前完成；Git POST 流式 1 MiB。**T-UPGRADE 并发测试**：心跳先提交→扩容后提交；扩容先提交→旧心跳提交失败；两个扩容并发；扩容与 T-FINAL 并发。
-7. **Range / 304 / 416**：全 Range 形式；前置 416/304 不计下载；后置由 T-FINAL(0) 释放；206 区间与校验器一致性。
+7. **Range / 304 / 416**：全 Range 形式；前置 416/304 不计下载；后置由 T-FINAL(`final_delta=0`) 释放；206 区间与校验器一致性。
 8. **缓存与异常矩阵**：真实 `workerd` 原生切片、`If-Range` 剥离 `Range`、异常矩阵、30–40 MB 无整包缓冲。
 9. **元数据与管理**：`release_manifest` 必填 sha256；PBKDF2 CPU 实测；唯一权威、Session 失效、CSRF、AI Agent 指南复制。
 10. **路径与代理**：合法资源通过；编码绕过拒绝；Git POST 边界；HEAD 不计 B3。
