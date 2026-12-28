@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.9（2026-12-28）。基于 v1.8 审查意见修订：澄清 T-HEARTBEAT 的 B2 `+3` 预扣已在完整文档 SQL 中落实（v1.8 第 488/491 行），补齐 T-ZOMBIE 尾量计提的运行时联合证明、T-HEARTBEAT 完整字段断言，以及 T-ENTRY 保守预扣的吞吐口径说明。
+> 版本 v1.10（2026-12-28）。基于 v1.9 审查意见修订：修正 T-ZOMBIE 为完整释放租约剩余预占 `R` 同时计提最坏尾量 `billed`，重新核对 I1/I2/全局字节预算与配置下调守卫；澄清 `head_ip_quota` 只是 `ip_quota` 的 key 类型；补全 T-UPGRADE 并发测试清单。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 九轮审查落实索引
+### 0.2 十轮审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -40,6 +40,7 @@
 | v1.6 审查 8 项 | §5.5 索引清单重算全部 W（`rows_written` 含主键索引）、跨日活跃租约配置下调守卫、§5.2 `lease_version` 零增量 CAS、`?final_delta <= ?reserved_remaining` SQL 约束、B1 与内部 HEAD 预检口径、T-TOPUP 公式、T-B2-RESERVE 批次上限 |
 | v1.7 审查 7 项 | §5.2 T-HEARTBEAT 字节预算 WHERE 去掉误减 delta、B1 入站计数提前至入口事务（与 T-ACQUIRE 分离）、§5.2/§5.5 用户 HEAD 全套配额写行 W=11、§3.4/§5.5 管理端 Release 单事务 1 条、§5.9 I1 分阶段守恒表述、§5.5 配置下调完整事务 SQL |
 | v1.8 审查 3 项 | §5.2 T-HEARTBEAT 的 B2 `+3` 预扣与守卫已在完整文档落实（明确标注行号）、§5.9 I1 僵尸尾量运行时联合证明、§5.2 心跳完整字段断言与 CAS、§5.5 T-ENTRY 保守预扣吞吐口径 |
+| v1.9 审查 1 P0 + 2 非阻断 | §5.2 T-ZOMBIE 完整释放 `R` 并计提 `billed`、§5.9 I1/I2/字节预算/配置守卫重新核对、§2.1 澄清 `head_ip_quota` 为 `ip_quota` key 类型、§10 T-UPGRADE 并发测试 |
 
 ---
 
@@ -401,7 +402,9 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 ```
 `W`：公开读与 GET 下载入口 **3**、用户 HEAD **11**（3 + 2×4）、授权 **7**、登录 **4**、管理写 **9**。T-ENTRY 失败（429/503）立即拒绝，不发起任何上游请求。
 
-**用户 HEAD 的四条配额 UPSERT（完整口径，均在 T-ENTRY 同一事务内，?claim_id 守卫）**：`head_ip_quota`（key `<hour>|head|<ip>`，条件 `head_ip_hour_cap`）、`ip_quota` 日/小时、`token_quota`，全部带 `expires_at <= ?now THEN 1 ELSE count + 1` 与 `last_claim_id = ?claim_id`；断言逐条检查 `COALESCE((SELECT last_claim_id ...),'') = ?claim_id`。
+**命名澄清**：全文出现的「head_ip_quota」**不是独立表**，而是 `ip_quota` 表中 key 为 `<hour>|head|<ip>` 的一条配额记录；Schema 仅有一张 `ip_quota` 表（§2.1），写行账本按同一张表计算。
+
+**用户 HEAD 的四条配额 UPSERT（完整口径，均在 T-ENTRY 同一事务内，?claim_id 守卫）**：`ip_quota` 的 head key（`<hour>|head|<ip>`，条件 `head_ip_hour_cap`）、`ip_quota` 日 key、`ip_quota` 小时 key、`token_quota`，全部带 `expires_at <= ?now THEN 1 ELSE count + 1` 与 `last_claim_id = ?claim_id`；断言逐条检查 `COALESCE((SELECT last_claim_id ...),'') = ?claim_id`。
 
 **T-ACQUIRE（仅 GET 下载 / Git 会话的下载预占；B1 已在 T-ENTRY 计入，本事务不再加 requests）**：
 ```
@@ -549,17 +552,20 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 ```
 幂等与重试：重复调用因 `state='active'` 失效 → `tx_guard` 回滚零写入；调用方捕获后先重读租约：`settled` → 幂等成功；`expired` → 409；`active` → 用当前 `reserved_bytes` 与累加器重算参数，以同一 `txn_claim_id` 提交一次；仍失败 503，由僵尸清理兜底。
 
-**T-ZOMBIE（崩溃尾量 SQL 强制最坏计提）**：
+**T-ZOMBIE（崩溃尾量 SQL 强制最坏计提 + 完整释放租约预占）**：
+- 设 `R = ?reserved_bytes` 为租约当前剩余预占，`W = heartbeat_window_byte_cap`，`billed = MIN(R, W)` 为最坏未结算尾量。
+- **完整释放语义**：从 `bytes_reserved` 扣除**全部 `R`**（不是 `R − billed`），同时把 `billed` 计入 `bytes_out`；真正归还的预算为 `R − billed`，净占用下降 `R − billed`。这样 `bytes_reserved` 始终等于活跃租约 `reserved_bytes` 之和（I2），且 `billed` 不会同时残留在 `bytes_reserved` 与 `bytes_out`（不重复占用）。
 ```
+-- 1) 预算结算：完整释放 R，计提 billed（账本 +0：终态 4 写行已在 T-ACQUIRE 预付）
 UPDATE budget_state
-SET bytes_reserved = bytes_reserved - ?release, bytes_out = bytes_out + ?billed,
+SET bytes_reserved = bytes_reserved - ?reserved_bytes, bytes_out = bytes_out + ?billed,
     downloads_active = downloads_active - 1, d1_rows_estimated = d1_rows_estimated,
     last_claim_id = ?txn_claim_id
 WHERE day = ?day
   AND bytes_reserved >= ?reserved_bytes AND downloads_active >= 1
   AND bytes_out + ?billed <= (SELECT daily_byte_cap FROM settings WHERE id=1)
   AND ?billed = MIN(?reserved_bytes, (SELECT heartbeat_window_byte_cap FROM settings WHERE id=1))
-  AND ?release = ?reserved_bytes - ?billed
+  AND ?billed <= ?reserved_bytes
   AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
               AND heartbeat_at < ?zombie_cutoff AND reserved_bytes = ?reserved_bytes)
 -- 2) 租约标记 expired（不写 heartbeat_at → 实际 3 写行 ≤ 预付 4）
@@ -752,10 +758,10 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 - **I1 字节守恒（分阶段保守上界）**：
   - **活跃租约期**：`真实累计出站 ≤ bytes_out + bytes_reserved`（逐 chunk 双闸门保证；且 `bytes_out + bytes_reserved <= daily_byte_cap`，预算不会在传输中被突破）；此时尚未结算的字节由预占覆盖，不要求 `真实累计出站 ≤ bytes_out`；
-  - **单个僵尸租约结算后（运行时 + SQL 联合证明）**：设 `U` 为上次确认结算（T-ACQUIRE 或 T-HEARTBEAT）之后、Worker 崩溃之前**实际写出**但尚未结算的字节，`R` 为上次确认结算时的租约剩余预占，`W = heartbeat_window_byte_cap`。**运行时前提**：逐 chunk 双闸门（§5.1）对**所有下载类型（含已知 `content_length` 的下载）同等生效**，闸门 1 保证 `U ≤ W`，闸门 2 保证 `U ≤ R`，故 `U ≤ min(R, W)`；**SQL 层**：T-ZOMBIE 以 `?billed = MIN(?reserved_bytes, heartbeat_window_byte_cap)` 强制计提 `min(R, W)` 进 `bytes_out` 并释放 `R − min(R, W)`。两层独立且上界相同，故该租约未结算真实出站 ≤ 计提值。**512 MiB 硬上限仅限制未知长度下载的总量，不豁免任何下载的逐 chunk 窗口闸门**；
+  - **单个僵尸租约结算后（运行时 + SQL 联合证明）**：设 `U` 为上次确认结算（T-ACQUIRE 或 T-HEARTBEAT）之后、Worker 崩溃之前**实际写出**但尚未结算的字节，`R` 为上次确认结算时的租约剩余预占，`W = heartbeat_window_byte_cap`。**运行时前提**：逐 chunk 双闸门（§5.1）对**所有下载类型（含已知 `content_length` 的下载）同等生效**，闸门 1 保证 `U ≤ W`，闸门 2 保证 `U ≤ R`，故 `U ≤ min(R, W)`；**SQL 层**：T-ZOMBIE 以 `?billed = MIN(?reserved_bytes, heartbeat_window_byte_cap)` 计提 `min(R, W)` 进 `bytes_out`，**并从 `bytes_reserved` 完整扣除全部 `R`**。两层独立且上界相同，故该租约未结算真实出站 ≤ 计提值；且结算后总占用 `(bytes_out + billed) + (bytes_reserved − R) = (bytes_out + bytes_reserved) − (R − billed) ≤ 结算前总占用 ≤ daily_byte_cap`，**全局字节预算不升反降**。**512 MiB 硬上限仅限制未知长度下载的总量，不豁免任何下载的逐 chunk 窗口闸门**；
   - **全部租约终态后**：`真实累计出站 ≤ bytes_out ≤ daily_byte_cap`。
   - 因此内部预算不被低估；不宣称活跃期 `bytes_out` 已等于真实出站，也不宣称崩溃场景精确字节。
-- **I2 租约预占一致**：`budget_state[day].bytes_reserved = SUM(download_leases.reserved_bytes WHERE state='active' AND day=该日)`。
+- **I2 租约预占一致**：`budget_state[day].bytes_reserved = SUM(download_leases.reserved_bytes WHERE state='active' AND day=该日)`；T-FINAL 释放 `reserved_remaining` 且租约退出 active，T-ZOMBIE **完整释放 `R`** 且租约退出 active，因此两种终态路径均保持 I2（v1.9 的「仅释放 `R − billed`」会残留 `billed` 预占导致 I2 破坏，v1.10 已修正）。
 - **I3 并发名额一致**：`budget_state[day].downloads_active = COUNT(download_leases WHERE state='active' AND day=该日)`。
 - **I4 B2 账本守恒（测试环境按 `meta.rows_written` 验证）**：每事务 `Δd1_rows_estimated ≥ 实际写行（含主键/二级索引）`；T-ENTRY `+W`、T-ACQUIRE `+15`、T-FINAL/T-ZOMBIE `+0`；`d1_rows_estimated <= budget` 恒成立 → `budget − 实际已写行 >= 活跃租约未付终态写行`；跨日活跃租约的配置下调守卫保护旧预算日。
 - **I5 心跳零增量幂等**：`last_claim_id`、`accounted_bytes`、`lease_version` 三者共同唯一确定旧状态；`delta = 0` 时并发重复心跳仍仅一笔提交。
@@ -896,9 +902,9 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 1. **B2 写行校准**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= Δd1_rows_estimated`（含主键/二级索引）；用户 HEAD 断言 W=11 覆盖 head_ip_quota + ip_day + ip_hour + token；管理端 Release 导入只返回候选、`POST /admin/releases` 单事务只写 1 条 manifest；Tier C 与清理批次不超 §5.5 上限；管理员下调 `d1_daily_write_budget`/`daily_byte_cap` 的并发测试（当日与所有有活跃租约的历史预算日、与心跳/终态并发交错）均符合守卫。
 2. **T-ENTRY / B1 无空档**：每日首请求创建预算行；**上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2**；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
 3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 15`；0 行/崩溃零部分写入；账本 `+15` 含终态预付 4。
-4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_rows_estimated` 每次 `+3` 且不超过预算**；完整字段断言（budget 侧 `bytes_out`/`d1_rows_estimated`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提并验证 §5.9 I1 运行时联合前提（**已知与未知长度下载均受逐 chunk 窗口闸门约束**）；T-FINAL 重读重试与幂等响应可区分。
+4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_rows_estimated` 每次 `+3` 且不超过预算**；完整字段断言（budget 侧 `bytes_out`/`d1_rows_estimated`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
 5. **熔断**：`circuit_open=1` → R2 停流；`downloads_paused=1` → 已预占继续。
-6. **T-TOPUP / T-UPGRADE / Git**：512 MiB 仅未知长度；公式不含 `+delta`；T-UPGRADE 在 0 响应体字节前完成；Git POST 流式 1 MiB。
+6. **T-TOPUP / T-UPGRADE / Git**：512 MiB 仅未知长度；公式不含 `+delta`；T-UPGRADE 在 0 响应体字节前完成；Git POST 流式 1 MiB。**T-UPGRADE 并发测试**：心跳先提交→扩容后提交；扩容先提交→旧心跳提交失败；两个扩容并发；扩容与 T-FINAL 并发。
 7. **Range / 304 / 416**：全 Range 形式；前置 416/304 不计下载；后置由 T-FINAL(0) 释放；206 区间与校验器一致性。
 8. **缓存与异常矩阵**：真实 `workerd` 原生切片、`If-Range` 剥离 `Range`、异常矩阵、30–40 MB 无整包缓冲。
 9. **元数据与管理**：`release_manifest` 必填 sha256；PBKDF2 CPU 实测；唯一权威、Session 失效、CSRF、AI Agent 指南复制。
