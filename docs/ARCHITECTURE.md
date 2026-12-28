@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.24（2026-12-28）。基于最终意见修订：明确 B4 为每日容量规划与单事务校准指标，非系统内部可强制执行的每日硬熔断；架构冻结候选。
+> 版本 v1.25（2026-12-28）。按 RFC 9110 §13.1.5 修正 §6.4 If-Range 的 HTTP-date 匹配条件为与当前 Last-Modified 精确相等（不套用 If-Unmodified-Since 的「不晚于」规则）；其余章节不再改动。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -55,6 +55,7 @@
 | v1.20 二轮审查 1 P0 + 5 P1 + 4 P2 | §5.2 写前只读权威检查、§5.6 写事务禁止同 claim 重试、§5.2/§8.2 登录 `password_epoch` CAS、§2.2 B4 读行预算、§7.1 base64url 解码后同标准校验、§5.5 吞吐量口径、§9 WAF 规则参数表、§6.4 If-Range 强校验、§7.1 字面百分号规则 |
 | 有条件通过意见 4 项 | §6.3 `cache.put()` 正常解析 vs 抛错、§2.2 B4 校准目标与降级阈值边界、§6.4 If-Range 日期语义、§5.5 `T-ADMIN-LOGIN` 单独标注 |
 | 最终意见 1 项 | §2.2/§10 B4 明确为「每日容量规划目标 + 单事务校准指标」，非每日硬熔断 |
+| RFC 9110 §13.1.5 核对 | §6.4 If-Range HTTP-date 改为与 `Last-Modified` 精确相等；架构冻结候选 v1.25 |
 
 ---
 
@@ -849,7 +850,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 ### 6.4 Range 与条件请求
 
 - 单段 `Range`；多段 → 忽略 Range 返回完整 200；
-- `If-Range` 应用层处理：先以无 Range 缓存键读 `ETag`/`Last-Modified`；**使用强 ETag 比较**（弱 ETag `W/"..."` 不得作为强匹配）；日期验证按 HTTP 条件请求语义（RFC 9110）：`Last-Modified` **不晚于** `If-Range` 日期且资源未发生更强变更即视为匹配（**不要求 HTTP-date 字符串精确相等**）；匹配才带 Range 调 `cache.match()` 返回 206/416；**验证失败（含弱 ETag、日期不满足）时忽略 Range，传给 `cache.match()` 的请求不带 Range，返回完整 200**（不继续返回部分响应），再按 `If-None-Match`/`If-Modified-Since` 判定 304/完整 200；
+- `If-Range` 应用层处理（RFC 9110 §13.1.5）：先以无 Range 缓存键读 `ETag`/`Last-Modified`；**强 ETag 比较**（弱 ETag `W/"..."` 不是强验证器，条件为 false）；**HTTP-date 验证器必须与当前表示的 `Last-Modified` 字段值精确相等**才为 true（**不套用 `If-Unmodified-Since` 的「不晚于」比较规则**）；验证为 true 才带 Range 调 `cache.match()` 返回 206/416；**为 false 时忽略 Range，传给 `cache.match()` 的请求不带 Range，返回完整 200**（不继续返回部分响应），再按 `If-None-Match`/`If-Modified-Since` 判定 304/完整 200；
 - **304 终态**：优先 T-ACQUIRE 前判定直接 304；后置 304 由 T-FINAL(`final_delta=0`) 释放；
 - 上游路径：转发 Range 与条件头，`redirect: 'manual'` 逐跳校验；206/416/304 净化透传（416 清空响应体）；200 按 §6.3 尽力写缓存；
 - 中断：signal abort / 流 `cancel` → Tier C 汇总并 T-FINAL 原子结算。
@@ -967,7 +968,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 9. **元数据与管理**：`release_manifest` 必填 sha256；PBKDF2 CPU 实测；唯一权威、Session 失效、CSRF、AI Agent 指南复制；**未认证 `/admin/*` 请求断言仅执行 T-ENTRY(W=6)、零业务表写入；认证后的 `T-ADMIN-LOGIN`/`PASSWORD`/`SETTINGS`/`REPO`/`RELEASE`/`MAINTENANCE` 各自断言 `meta.rows_written <= W`(4/4/4/5/5/4) 并独立预扣 B2**；写前预筛边界测试：`49,979 + 7 + 7×2 = 50,000` 时预筛不得提前拒绝；Free 计划上调硬上限测试：`new_d1_daily_write_budget > 60000` 或 `new_worker_daily_request_cap > 80000` 必须 R2 回滚。
 10. **路径与代理**：合法资源通过；编码绕过拒绝；Git POST 边界；HEAD 不计 B3。
 
-11. **B4 读行校准（容量规划目标，非每日硬熔断）**：逐事务统计 `meta.rows_read` 并与该事务的读行校准上界比较，用于识别高读行查询、校准查询成本与压力测试；`d1_daily_read_budget = 4,000,000` 是**每日容量规划目标（D1 Free 5,000,000 读行的 80%）**，**不是系统内部可强制执行的每日硬预算**——单事务 `meta.rows_read` 上界不能证明全天累计读行不超过 400 万，且读行计量发生在查询执行之后，不能当作事前保护。CF-OUG 不引入读行预占与结算机制；实际每日平台读行额度依赖 Cloudflare Dashboard 用量监控。测试同时覆盖：7429/超时写事务断言零同 claim 重试，T-FINAL 调用方重读重试在 `last_claim_id` 被其他事务覆盖时仍不重复结算；**登录与改密并发断言旧密码在改密提交后不能签发新 Session**（`password_hash` + `password_epoch` CAS）；**base64url 解码后含 `../`、反斜杠、控制字符、残留 `%` 的 tag/ref 断言 403**，强 ETag/弱 ETag 的 If-Range 行为符合 §6.4。
+11. **B4 读行校准（容量规划目标，非每日硬熔断）**：逐事务统计 `meta.rows_read` 并与该事务的读行校准上界比较，用于识别高读行查询、校准查询成本与压力测试；`d1_daily_read_budget = 4,000,000` 是**每日容量规划目标（D1 Free 5,000,000 读行的 80%）**，**不是系统内部可强制执行的每日硬预算**——单事务 `meta.rows_read` 上界不能证明全天累计读行不超过 400 万，且读行计量发生在查询执行之后，不能当作事前保护。CF-OUG 不引入读行预占与结算机制；实际每日平台读行额度依赖 Cloudflare Dashboard 用量监控。测试同时覆盖：7429/超时写事务断言零同 claim 重试，T-FINAL 调用方重读重试在 `last_claim_id` 被其他事务覆盖时仍不重复结算；**登录与改密并发断言旧密码在改密提交后不能签发新 Session**（`password_hash` + `password_epoch` CAS）；**base64url 解码后含 `../`、反斜杠、控制字符、残留 `%` 的 tag/ref 断言 403**，强 ETag/弱 ETag 与 HTTP-date 精确相等的 If-Range 行为符合 §6.4。
 
 ## 11. 明确不做的扩张
 
