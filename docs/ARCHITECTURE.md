@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.21（2026-12-28）。基于 v1.20 审查意见修订：Tier B 前置覆盖所有非 `/healthz` 入口（含 `/v1/status` 与全部 `/admin/*`）、修正 WAF 速率计数口径（不得换算为全站日上限）、补全 `__Host-` Cookie 必要属性、补写跨日次日首笔终态的初始条件证明与专项测试。
+> 版本 v1.22（2026-12-28）。基于 v1.20 审查意见修订：新增写前只读权威检查以削减失败写批次、写事务 7429/超时禁止同 claim 重试、登录 `password_epoch` CAS、D1 读行预算 B4、base64url 解码后完整路径校验，并澄清吞吐量/WAF 参数/If-Range/字面百分号规则。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 二十一审查落实索引
+### 0.2 二十二审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -52,6 +52,7 @@
 | v1.18 审查 1 P0 + 3 P1 + 1 P2 | §5.2/§8.2 `/admin/login` 唯一未认证事务例外与 CSRF/Origin 阶段、预筛仅用单调数据、登录 IP 限流与锁定后零业务写入、§5.5/§10 双环境平台计量门禁、Free 计划 B2/B1 硬上限 SQL 约束 |
 | v1.19 审查 2 P0 + 3 P1 | §5.2 T-ENTRY 路径配额显式条件分支与逐路径 W 对账、§2.2/§5.6 B0 不可保证风险与 WAF 60/min、统一 WAF→Tier B→T-ENTRY 顺序、§5.7 熔断期 T-FINAL 不执行由 T-ZOMBIE 延迟释放、登录锁定仍计 T-ENTRY W=6 |
 | v1.20 审查 1 P0 + 2 P1 | §5.6 Tier B 覆盖全部非 `/healthz` 入口、§2.2/§5.6 修正 WAF 计数口径、§8.2 `__Host-` Cookie 完整属性、§5.5/§10 跨日次日首笔终态初始条件证明与专项测试 |
+| v1.20 二轮审查 1 P0 + 5 P1 + 4 P2 | §5.2 写前只读权威检查、§5.6 写事务禁止同 claim 重试、§5.2/§8.2 登录 `password_epoch` CAS、§2.2 B4 读行预算、§7.1 base64url 解码后同标准校验、§5.5 吞吐量口径、§9 WAF 规则参数表、§6.4 If-Range 强校验、§7.1 字面百分号规则 |
 
 ---
 
@@ -148,6 +149,7 @@ CREATE TABLE IF NOT EXISTS settings (
   daily_download_cap INTEGER NOT NULL DEFAULT 5000,
   daily_byte_cap INTEGER NOT NULL DEFAULT 5368709120,      -- 5 GiB（按预占日）
   d1_daily_write_budget INTEGER NOT NULL DEFAULT 50000,   -- 单调累计写行上限
+  d1_daily_read_budget INTEGER NOT NULL DEFAULT 4000000,  -- B4：D1 Free 5,000,000 读行的 80%
   heartbeat_window_byte_cap INTEGER NOT NULL DEFAULT 262144, -- 256 KiB
   unknown_size_reserve INTEGER NOT NULL DEFAULT 33554432, -- 32 MiB 初始/追加步长
   unknown_size_hard_cap INTEGER NOT NULL DEFAULT 536870912, -- 512 MiB 仅未知长度单租约硬上限
@@ -283,6 +285,7 @@ CREATE INDEX IF NOT EXISTS idx_access_logs_ts ON access_logs(ts DESC);
 | **B1 内部准入请求预算** `worker_daily_request_cap` | **成功通过入口事务 T-ENTRY 的入站非 `/healthz` 请求数（admitted requests）** | 业务准入预算（非平台请求保护） | **每个入站请求最先执行 T-ENTRY `requests+1`**，早于任何上游预检、管理员认证、业务授权、缓存查询、Range/304 前置判定；T-ENTRY 完整提交才计入，任一条件失败则整批回滚、零 D1 写入（不消耗 B1/B2）；**内部上游 HEAD 预检不计 B1**（§2.3） | D1 不可用 → 503 fail-closed |
 | **B2 内部 D1 写行预算** `d1_daily_write_budget` | 本 Worker 全部 D1 写行（含主键/二级索引） | 全局单调累计最坏写行预扣，**按实际 UTC 写入日归属 `d1_write_ledger[?write_day]`** | 每个写事务按 §5.5 预扣完整 W（含账本表自身写入）；非终态事务额外预留 `SETTLE_W_MAX = 7 × (活跃租约数 + 本次新建租约数)` 终态余量；终态事务可用当日完整预算 | 非终态写失败 → 拒绝新写/停流；终态写由当日预留余量保障 |
 | **B3 业务下载额度** | 并发、下载次数、字节、IP/令牌配额 | 硬限制（全局原子预占） | §5.1–5.4 断言事务状态机；未知长度支持 T-TOPUP；僵尸尾量最坏计提 | 拒绝新下载，已获准下载继续 |
+| **B4 D1 读行预算** `d1_daily_read_budget` | D1 Free 5,000,000 读行/天 | 监控与保守降级（默认 4,000,000，80%） | isolate 累加 `meta.rows_read` → Tier C 汇总，按事务逐项校准上界；`COUNT(active_leases)` 走 `idx_leases_state` 且活跃租约上限受 `max_concurrent_downloads` 约束；管理面板读取一律带 `LIMIT` | 达到预警阈值时暂停 Tier C/清理并拒绝管理面板重查询，不阻断已获准下载 |
 
 **统一初始预算（全文一致，非已验证安全阈值）**：`worker_daily_request_cap = 20,000`/天、`d1_daily_write_budget = 50,000` 写行/天（D1 Free 100,000 留 50% 余量）、`daily_byte_cap = 5 GiB`/天（按预占日）、`daily_download_cap = 5,000`/天。上线后按实测复核调整。
 
@@ -411,7 +414,8 @@ JSON `{ "error": { "code": "...", "message": "...", "retry_after": 60 } }`：`AU
 在进入 T-ENTRY 写事务之前，先执行不产生任何 D1 写入的快速检查：
 1. WAF 速率规则与 Tier B isolate 内存 LRU（10s/60s 突发；含 `/admin/login` 的独立 IP 限流，见 §5.6）→ 超阈直接 429；
 2. **仅单调计数的只读缓存估计**（TTL ≤2s，仅用于提前拒绝、不作准入依据）：`requests >= worker_daily_request_cap` 或 `d1_write_ledger[?write_day].rows_estimated + W > d1_daily_write_budget`（用 `>` 与原子准入 `<=` 对齐，恰好等于上限时不提前拒绝；不含非单调项 `7×active_leases`）。因 `requests` 与 `rows_estimated` 均单调不减，缓存值 ≤ 真实值，故预筛绝不会误拒绝本可提交的合法请求。
-3. **非单调数据不参与提前拒绝**：`circuit_open`、`downloads_paused`、`active_leases` 与配置新值可能反向变化（熔断关闭、租约终态释放、管理员上调预算），缓存旧值会导致误拒绝；这些条件一律只在 T-ENTRY 的原子事务内以实时 D1 值判定。
+3. **非单调数据不参与缓存提前拒绝**：`circuit_open`、`downloads_paused`、`active_leases` 与配置新值可能反向变化（熔断关闭、租约终态释放、管理员上调预算），故绝不用 TTL 缓存旧值拒绝；其**实时权威值**见第 4 步只读检查，其余原子条件仍在 T-ENTRY 内判定。
+4. **写前只读权威检查（1 次只读 D1 查询，0 写行）**：在决定发起 T-ENTRY 写 batch 之前，执行只读 `SELECT circuit_open, downloads_paused, worker_daily_request_cap FROM settings WHERE id=1` 与 `SELECT requests FROM budget_state WHERE day=?today`、`SELECT rows_estimated FROM d1_write_ledger WHERE day=?write_day`；若 `circuit_open=1`、`downloads_paused=1`（下载路径）、`requests >= cap` 或 `rows_estimated + W > budget` 则**直接拒绝，根本不发起写 batch**。该检查读取实时权威值（非 TTL 缓存），把 `circuit_open`、B1 达上限、B2 耗尽等常见拒绝从「先写后回滚」变成「零写调用」；与原子 T-ENTRY 条件之间仍可能存在并发竞态，失败写批次仅剩此窄窗口。
 预筛只减少进入 T-ENTRY 的请求量，**不替代 T-ENTRY 的原子条件**；仅当预筛通过后，才执行下面的写事务。
 
 **T-ENTRY（准入请求闸：入口总请求计数，每个非 `/healthz` 入站请求最先执行，早于所有上游预检、管理员认证、业务授权、缓存查询、前置 416 或 304；仅完整提交才计入 B1 `requests`；W=6/14/10/6）**：
@@ -617,8 +621,8 @@ WHERE day = ?lease_day
   1. WAF + Tier B `/admin/login` IP 级限流（§5.6，先于 T-ENTRY，保护其 D1 写入成本）；
   2. T-ENTRY（W=6）提交；
   3. `Origin`/`Sec-Fetch-Site` 与登录表单 CSRF double-submit 校验（令牌由 `GET /admin/login` 下发，此时无需 Session）；
-  4. **只读** `SELECT password_hash, login_failed_count, login_locked_until FROM admin WHERE id=1`；若 `login_locked_until > now` → 直接 429 `AUTH_RATE_LIMITED`，**不执行 `T-ADMIN-LOGIN`、零业务写行**（但仍已产生 T-ENTRY W=6 的入口写入，由前置 WAF/Tier B 限速抑制）；
-  5. WebCrypto PBKDF2 校验密码（失败/成功均进入 `T-ADMIN-LOGIN` W=4：失败 `login_failed_count+1` 与必要时 `login_locked_until`，成功清零计数并签发 Session）；
+  4. **只读** `SELECT password_hash, password_epoch, login_failed_count, login_locked_until FROM admin WHERE id=1`；若 `login_locked_until > now` → 直接 429 `AUTH_RATE_LIMITED`，**不执行 `T-ADMIN-LOGIN`、零业务写行**（但仍已产生 T-ENTRY W=6 的入口写入，由前置 WAF/Tier B 限速抑制）；
+  5. WebCrypto PBKDF2 校验密码（失败/成功均进入 `T-ADMIN-LOGIN` W=4）：**事务 WHERE 同时校验 `password_hash = ?expected_hash AND password_epoch = ?expected_epoch`**（并发改密 CAS），失败计数/锁定或成功清零均只作用于预读的同一密码版本；成功路径以原子校验通过的 `password_epoch` 签发 Session，因此旧密码在改密提交后不可能再获得有效新 Session；
   6. 只有 `T-ADMIN-LOGIN` 提交后才建立 Session；后续 `/admin/*` 请求均走认证后阶段。
 因此「未认证请求不得进入管理独立事务」的准确表述为：**除 `/admin/login` 的 `T-ADMIN-LOGIN` 外，未认证请求不得进入任何管理员独立事务**。
 
@@ -709,6 +713,10 @@ UPSERT 最坏路径 = INSERT 新行（≥ UPDATE 旧行）。`lease_version`、`
 
 **T-B2-RESERVE 批次边界**：Tier C 单批 ≤1 仓库聚合 + 2 条日志；清理单批合计 ≤100 删除行；W_plan 由上表直接推导。
 
+**理论下载吞吐与 B3 业务上限的关系（面板明示）**：`daily_download_cap = 5,000` 只是 B3 业务硬上限；按 B2 账本，一次不含心跳的完整 GET 至少 `T-ENTRY 6 + T-ACQUIRE 14 + T-FINAL 7 = 27` 行，默认 `d1_daily_write_budget = 50,000` 下**纯下载理论上限约 `50,000 / 27 ≈ 1,851` 次/天**，计入心跳、Tier C、清理与管理操作后实际更低。管理面板须分列显示「B3 下载次数上限」与「B2 估算可支持次数」，避免误判剩余服务能力。
+
+**失败写批次的上限诚实边界**：写前只读权威检查（§5.2）已把 `circuit_open`、B1/B2 耗尽等常见拒绝变成「零写调用」，失败写批次仅剩检查与写事务之间的并发竞态窗口；WAF/Tier B 按 IP/机房近似限速，**并非全局失败事务数量硬上限**。若非生产 Cloudflare 环境实测证明失败 batch 计入平台 Rows written，须按实测系数进一步降低内部预算或收紧 Tier B/写前检查，并给出可执行的失败写入上界；在此之前**不宣称 B2 对平台日写行额度具有完整保护**。
+
 **跨日活跃租约的动态配置下调守卫（`POST /admin/settings` 完整事务 + `tx_guard`）**：
 ```
 claim_id = randomHex(16)
@@ -761,7 +769,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 - `/healthz` 0 D1、200 degraded，WAF 严格限速（10 请求/分钟/IP，且**豁免 T-ENTRY**）；`/v1/status`、`/v1/update` 60/分钟/IP 且 Tier B 前置；**全部 `/admin/*` 前置 WAF 30 请求/分钟/IP + Tier B 10 请求/分钟/IP、60 请求/小时/IP**（其中 `POST /admin/login` 更严：WAF 10/分钟/IP + Tier B 5/分钟/IP、20/小时/IP），均在 T-ENTRY 之前，确保未认证 `/admin/*` 与 `/v1/status` 请求无法绕过限流消耗共享 B2 预算；全站 WAF 60 请求/分钟/IP/机房（**按 IP/机房计数，不是全站共享上限，见 §2.2 B0 剩余风险**）；管理员账户锁定期间只读检查即 429，不触发 `T-ADMIN-LOGIN`（仅 T-ENTRY W=6）；
 - `settings`/`repos` 缓存 10 秒（最大撤销延迟 10 秒）；D1 故障绝不使用缓存白名单放行；
-- **7429**：只读/幂等退避重试 ≤2 次；预算事务仅允许以**同一 `txn_claim_id`** 重试一次（首次已提交则因 CAS/state 失效回滚，读状态判定）；禁止用新 claim 盲目重试写事务。
+- **7429 / 超时 / 连接中断重试契约**：7429 为 D1 overloaded，官方建议指数退避加抖动；**只读查询**可退避重试 ≤2 次；**写事务（T-ENTRY、T-ACQUIRE、T-HEARTBEAT、T-UPGRADE、T-B2-RESERVE、全部管理员管理事务）在 7429/超时/结果不确定时一律禁止同 `txn_claim_id` 重试**，直接返回 503/429 fail-closed，由调用方作为新请求发起（新 claim、新计数）。理由：Cloudflare 明确写操作可能在客户端超时或 5xx 后仍已提交，而 `last_claim_id` 只是单行「最后一次 claim」，会被后续并发事务覆盖，不能充当跨请求的持久幂等表；禁止写重试即可消除该覆盖窗口。**唯一例外是 T-FINAL 的调用方显式重读重试**：`download_leases.last_claim_id` + `lease_version` 是租约级持久化去重状态，只由该租约的终态/心跳事务写，不会被其他租约覆盖；调用方先读 `state`（`settled`→幂等成功、`expired`→409、`active`→用当前 `reserved_bytes` 与同一 claim 重算参数提交一次），仍失败则由 T-ZOMBIE 兜底。
 
 ### 5.7 故障矩阵
 
@@ -837,7 +845,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 ### 6.4 Range 与条件请求
 
 - 单段 `Range`；多段 → 忽略 Range 返回完整 200；
-- `If-Range` 应用层处理：先以无 Range 缓存键读 `ETag`/`Last-Modified`；匹配 → 带 Range 调 `cache.match()` 返回 206/416；**不匹配 → 传给 `cache.match()` 的请求显式不带 Range**，再按 `If-None-Match`/`If-Modified-Since` 判定 304/完整 200；
+- `If-Range` 应用层处理：先以无 Range 缓存键读 `ETag`/`Last-Modified`；**使用强 ETag 比较**（弱 ETag `W/"..."` 不得作为强匹配），日期验证用 `Last-Modified` 的精确 HTTP-date 比较；匹配才带 Range 调 `cache.match()` 返回 206/416；**验证失败（含弱 ETag、日期不等）时忽略 Range，传给 `cache.match()` 的请求不带 Range，返回完整 200**（不继续返回部分响应），再按 `If-None-Match`/`If-Modified-Since` 判定 304/完整 200；
 - **304 终态**：优先 T-ACQUIRE 前判定直接 304；后置 304 由 T-FINAL(`final_delta=0`) 释放；
 - 上游路径：转发 Range 与条件头，`redirect: 'manual'` 逐跳校验；206/416/304 净化透传（416 清空响应体）；200 按 §6.3 尽力写缓存；
 - 中断：signal abort / 流 `cancel` → Tier C 汇总并 T-FINAL 原子结算。
@@ -854,10 +862,11 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 **诚实边界**：`Request.url` 不能保证保留 request-target 原始字节。安全不依赖「发现 `..`」，而依赖「校验口径与实际上游 URL 完全一致」：
 
-1. 解析路径段 → 每段一次 `decodeURIComponent`（失败 403）→ 拒绝解码后仍含残留百分号转义（`%252e%252e` 得 `%2e%2e`）、`.`/`..`、NUL、控制字符、反斜杠、`%2f`/`%5c` → `encodeURIComponent` 重编码 → **只由规范段与固定模板重建上游 URL**；
+1. 解析路径段 → 每段仅一次 `decodeURIComponent`（失败 403）→ 拒绝解码后仍含残留百分号转义（`/ %[0-9A-Fa-f]{2} /`，如 `%252e%252e` 解码一次得 `%2e%2e`）、`.`/`..`、NUL、控制字符、反斜杠、`%2f`/`%5c` → `encodeURIComponent` 重编码一次 → **只由规范段与固定模板重建上游 URL**；
+   - **字面百分号规则（消除歧义）**：文件名中若真实含字面 `%`，外层 URL 须编码为 `%25`；一次解码后若该段仍匹配 `/ %[0-9A-Fa-f]{2} /` 则一律拒绝（视为残留转义），不支持含字面 `%` 的资产文件名，避免二次编码歧义；路径分隔符与控制字符一律拒绝；
 2. `owner`/`repo` 仅 `^[A-Za-z0-9._-]+$`，不含 `%`，规范小写，≤100 字符；
-3. 含 `/` 的 `tag`/`ref` 用 UTF-8 base64url（`A-Za-z0-9-_`）表示，服务端解码后按 `/` 分段重建；
-4. asset / raw 文件名允许空格、`+`、中文及合法百分号编码，单段一次解码重编码；
+3. 含 `/` 的 `tag`/`ref` 用 UTF-8 base64url（`A-Za-z0-9-_`）表示，服务端解码后按 `/` 分段，**每个解码后的内部段再次执行与第 1 步完全相同的完整安全校验**（一次解码、拒绝残留 `%`、`.`/`..`、NUL、控制字符、反斜杠、`%2f`/`%5c`），通过后才 `encodeURIComponent` 重编码并重建上游 URL；base64url 只是编码、不是安全净化，两套路径使用同一校验标准；
+4. asset / raw 文件名按单段一次解码重编码，适用第 1 步全部规则；
 5. 客户端代理 query 一律拒绝（Git `service=git-upload-pack` 除外）。
 
 ### 7.2 统一授权入口
@@ -921,7 +930,18 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 - `dist/worker.js`：单文件 ES module，零 npm 运行时依赖，内含管理面板，≤64 MiB、启动 ≤1 s、Free CPU ≤10 ms/请求；
 - `migrations/0001_init.sql`（与 `data/schema.sql` 一致，含 `settings` 单行初始化 INSERT）在 Dashboard D1 Console 执行；
-- Dashboard：D1 Binding 变量名 `DB`；§8.2 Secrets；Custom Domain `gh.bobvane.top`；Compatibility date ≥ `2026-11-17` 且标准 `TransformStream` 可用；WAF 速率规则（硬前置）；
+- Dashboard 配置：D1 Binding 变量名 `DB`；§8.2 Secrets；Custom Domain `gh.bobvane.top`；Compatibility date ≥ `2026-11-17` 且标准 `TransformStream` 可用；**WAF 速率规则（硬前置）**；
+- **WAF 规则参数清单（部署文档逐条核对，Free 计划按 IP/机房计数，非全局共享）**：
+
+| 规则 | 匹配表达式 | Characteristics | 窗口 | Requests per period | Mitigation timeout | 缓存请求计数 |
+|---|---|---|---|---|---|---|
+| 全站基线 | `http.host eq "gh.bobvane.top"` | `cf.colo.id, ip.src` | 1 min | 60 | 60 s | 是（Cache API 命中仍过 Worker） |
+| 健康检查 | `http.request.uri.path eq "/healthz"` | `cf.colo.id, ip.src` | 1 min | 10 | 60 s | 否 |
+| 公开状态/更新 | `http.request.uri.path eq "/v1/status" or ... "/v1/update"` | `cf.colo.id, ip.src` | 1 min | 60 | 60 s | 是 |
+| 管理入口 | `http.request.uri.path starts_with "/admin/"`（**不含 `/admin/login` 的更严规则覆盖**） | `cf.colo.id, ip.src` | 1 min | 30 | 300 s | 否 |
+| 管理员登录 | `http.request.method eq "POST" and http.request.uri.path eq "/admin/login"` | `cf.colo.id, ip.src` | 1 min | 10 | 600 s | 否 |
+
+`/admin/login` 规则匹配优先级高于通用 `/admin/` 规则，避免被意外削弱；
 - 更新只替换 `dist/worker.js`，提供版本回滚说明；
 - **不配置**：Workers Caching、Rate Limiting binding、Analytics Engine binding；
 - **目标环境实测清单**：`TransformStream`、`request.signal`、`DELETE ... LIMIT`、Cache API Range/`If-Range`、**D1 `meta.rows_written` 逐事务校准（§5.5）**、Dashboard 粘贴/保存/Deploy 与启动时间。
@@ -933,7 +953,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 对每个事务验证 **R1 / R2 / R3** 并断言 §5.9 I1–I6：
 
 1. **B2 自然日写行校准与跨日验证**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`（含主键/二级索引与账本自身）；**跨日测试：28 日创建租约、29 日心跳与终态，断言 29 日写行全部计入 `d1_write_ledger[2026-12-29]`；跨日首笔终态专项：28 日建立多个活跃租约，29 日不先发生任何非终态事务，直接连续执行 T-FINAL/T-ZOMBIE，断言全部成功且 `rows_estimated(29) <= budget`；终态余量测试：3 个活跃租约时非终态账本最多到 49,979，3 个 T-FINAL 各写 7 行后恰为 50,000 不越界；T-ACQUIRE 守卫断言包含新建租约的 `+1` 份余量**；**UTC 午夜边界测试：T-ENTRY 在 23:59:59 固定 `?lease_day`，T-ACQUIRE 在 00:00:01 执行仍使用同一 `?lease_day`，而 `?write_day` 为新日，断言 `budget_state[旧日]` 与 `d1_write_ledger[新日]` 各自正确更新且租约建立成功**；配置下调边界测试：`当前日=100, active=0, new_budget=102` 必须整批回滚（显式 `+4`）；且历史某日 `48,000`、当前日 `1,000`、下调至 `20,000` 必须允许通过（不使用历史 MAX）；管理员配置更新断言 `meta.rows_written <= 4` 且 `+4`；用户 HEAD W=14；管理端 Release 单事务 1 条；Tier C/清理不超 §5.5 上限；配置下调并发测试覆盖所有 ledger 日与有活跃租约的预占日。
-2. **T-ENTRY / B1 准入语义**：每日首请求创建预算行；上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2；**T-ENTRY 拒绝路径（B2 耗尽、`circuit_open=1`、B1 达上限、配额不足）断言 `tx_guard` 整批回滚、持久状态零写入、`requests` 不增加**；**失败 batch 平台计量专项测试（双环境）**：① 本地 `workerd`/D1 验证回滚、持久状态与 `meta.rows_written`；② 独立非生产 Cloudflare Worker/D1 测试环境（不部署生产）连续 N 次失败请求，对比 Dashboard/Analytics `Rows written` 前后差值，覆盖 T-ENTRY 拒绝路径与 `T-ADMIN-SETTINGS` 配置下调失败路径；写前预筛命中时断言 0 次 `db.batch()` 写调用；**Tier B 覆盖测试：连续高飞 `/v1/status` 与未认证 `/admin/*` 请求，断言在 T-ENTRY 之前被 429 拦截、零 `d1_write_ledger` 写入**；预筛误拒绝测试：缓存 `active_leases` 偏高或 `circuit_open`/预算上调后，断言单调预筛不误拒绝原子准入可成功的请求；登录入口测试：IP 限流、锁定期间零 `T-ADMIN-LOGIN` 写入、CSRF/Origin 校验阶段；并由 WAF/Dashboard 覆盖 attempts 计数；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
+2. **T-ENTRY / B1 准入语义**：每日首请求创建预算行；上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2；**T-ENTRY 拒绝路径（B2 耗尽、`circuit_open=1`、B1 达上限、配额不足）断言 `tx_guard` 整批回滚、持久状态零写入、`requests` 不增加**；**失败 batch 平台计量专项测试（双环境）**：① 本地 `workerd`/D1 验证回滚、持久状态与 `meta.rows_written`；② 独立非生产 Cloudflare Worker/D1 测试环境（不部署生产）连续 N 次失败请求，对比 Dashboard/Analytics `Rows written` 前后差值，覆盖 T-ENTRY 拒绝路径、`T-ADMIN-SETTINGS` 配置下调失败路径，以及 `circuit_open=1`、配额不足等重复失败场景；写前预筛命中时断言 0 次 `db.batch()` 写调用；**Tier B 覆盖测试：连续高飞 `/v1/status` 与未认证 `/admin/*` 请求，断言在 T-ENTRY 之前被 429 拦截、零 `d1_write_ledger` 写入**；预筛误拒绝测试：缓存 `active_leases` 偏高或 `circuit_open`/预算上调后，断言单调预筛不误拒绝原子准入可成功的请求；登录入口测试：IP 限流、锁定期间零 `T-ADMIN-LOGIN` 写入、CSRF/Origin 校验阶段；并由 WAF/Dashboard 覆盖 attempts 计数；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
 3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 14`；0 行/崩溃零部分写入；`d1_write_ledger[?write_day]` `+14`。
 4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_write_ledger[?write_day]` 每次 `+6` 且不超过预算**；完整字段断言（B2 侧 `rows_estimated`，B3 侧 `bytes_out`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
 5. **熔断与锁定 Delayed 清理**：`circuit_open=1` → T-HEARTBEAT/T-FINAL 均 R2，停流且**立即 T-FINAL 不执行**，断言 T-ZOMBIE 在 60s 后计提 `MIN(R,W)` 并完整释放 R、并发名额与 `bytes_reserved` 恢复（§5.7 明确行为）；`downloads_paused=1` → 已预占继续；锁定期间登录请求断言仅 T-ENTRY W=6、零 `T-ADMIN-LOGIN` 写入
@@ -942,6 +962,8 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 8. **缓存与异常矩阵**：真实 `workerd` 原生切片、`If-Range` 剥离 `Range`、异常矩阵、30–40 MB 无整包缓冲。
 9. **元数据与管理**：`release_manifest` 必填 sha256；PBKDF2 CPU 实测；唯一权威、Session 失效、CSRF、AI Agent 指南复制；**未认证 `/admin/*` 请求断言仅执行 T-ENTRY(W=6)、零业务表写入；认证后的 `T-ADMIN-LOGIN`/`PASSWORD`/`SETTINGS`/`REPO`/`RELEASE`/`MAINTENANCE` 各自断言 `meta.rows_written <= W`(4/4/4/5/5/4) 并独立预扣 B2**；写前预筛边界测试：`49,979 + 7 + 7×2 = 50,000` 时预筛不得提前拒绝；Free 计划上调硬上限测试：`new_d1_daily_write_budget > 60000` 或 `new_worker_daily_request_cap > 80000` 必须 R2 回滚。
 10. **路径与代理**：合法资源通过；编码绕过拒绝；Git POST 边界；HEAD 不计 B3。
+
+11. **B4 读行校准与边界安全**：逐事务统计 `meta.rows_read` 并断言不超过 B4 校准上界（`d1_daily_read_budget = 4,000,000` 为 5,000,000 的 80%），含 `COUNT(active_leases)`、写前只读权威检查、配额 UPSERT 冲突检查、管理面板 `LIMIT` 查询；**7429/超时写事务断言零同 claim 重试**，T-FINAL 调用方重读重试在 `last_claim_id` 被其他事务覆盖时仍不重复结算；**登录与改密并发断言旧密码在改密提交后不能签发新 Session**（`password_hash` + `password_epoch` CAS）；**base64url 解码后含 `../`、反斜杠、控制字符、残留 `%` 的 tag/ref 断言 403**，强 ETag/弱 ETag 的 If-Range 行为符合 §6.4。
 
 ## 11. 明确不做的扩张
 
