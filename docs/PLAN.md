@@ -50,7 +50,7 @@ CF-OUG = Cloudflare Open Update Gateway（Cloudflare 开源软件更新加速网
 
 ### 必须调整的设计口径（8 项）
 
-1. **免费版容量硬天花板**：Workers Free 100,000 请求/天（账户共享，UTC 00:00 重置，超额 1027）、10 ms CPU/请求、50 外部子请求/请求、50 Cache API 调用/请求（与 fetch 共享）；D1 Free 5,000,000 读行/天、100,000 写行/天、单库 500 MB、单库单线程、无交互式事务、过载 7429。→ 内部预算必须显著低于平台额度（建议 ≤30,000 请求/天、≤30,000 D1 写行/天），减少每请求 D1 查询，使用条件原子 `UPDATE ... WHERE ... RETURNING` 与 `db.batch()`；流量增长后升级 Workers Paid（$5/月起）。
+1. **免费版容量硬天花板**：Workers Free 100,000 请求/天（账户共享，UTC 00:00 重置，超额 1027）、10 ms CPU/请求、50 外部子请求/请求、50 Cache API 调用/请求（与 fetch 共享）；D1 Free 5,000,000 读行/天、100,000 写行/天、单库 500 MB、单库单线程、无交互式事务、过载 7429。→ 内部预算必须显著低于平台额度；`docs/ARCHITECTURE.md` v1.0 定初始预算为 ≤20,000 请求/天、≤50,000 D1 写行/天、≤5 GiB 出站字节/天（审查阶段提出的 30,000/30,000 同为初始建议，**均非已验证的安全阈值**，须按上线实测复核），减少每请求 D1 查询，使用条件原子 `UPDATE ... WHERE ... RETURNING` 与 `db.batch()`；流量增长后升级 Workers Paid（$5/月起）。
 2. **无实时账户额度 API**：Worker 运行时无法读取剩余免费额度；Dashboard/GraphQL 有聚合延迟与自适应采样。→ 与所有者说明第 3 条一致：内部精确计量 + 保守熔断 + Cloudflare Dashboard 用量监控，文档明示「无法保证先于平台 1027 / D1 日限额触发」；安全路由 fail-closed。
 3. **缓存改为 Cache API 手动方案**：纯 Dashboard 粘贴无法启用 Workers Caching（需 Wrangler 4.69+ `cache.enabled`，Dashboard UI 尚未开放）；Cache API 只缓存完整 200、不缓存 206、不跨机房复制、无全局 purge、命中仍执行 Worker 并计请求数，Dashboard 预览无缓存效果。→ 仅缓存完整 200 响应并 `cache.match` 用 Range 切片返回 206；Git / 动态 / 管理接口 `no-store`；缓存命中与未命中按本机房 `cache.match()` 结果统计。
 4. **Range 覆盖边界**：Release 附件与 Raw 支持 206/416；**Codeload ZIP/TAR.GZ 上游不支持 Range**（忽略 Range 返回 200 全量），无法在 Worker 内合成切片。→ Codeload 不承诺断点续传，在文档标注。
@@ -64,9 +64,9 @@ CF-OUG = Cloudflare Open Update Gateway（Cloudflare 开源软件更新加速网
 ## 当前阶段与门禁
 
 - [x] 立项：目录骨架、`docs/PREMISE.md`、Hermes 项目绑定
-- [x] **只读可行性审查**：结论见上；等待所有者确认口径调整
-- [ ] 所有者确认审查结论与必要的设计收窄
-- [ ] 整体架构设计（`docs/ARCHITECTURE.md`：DB 结构、接口定义、授权流程、缓存策略、模块依赖）
+- [x] **只读可行性审查**：结论见上（8 项收窄全部获所有者接受）
+- [x] **整体架构设计**：`docs/ARCHITECTURE.md` v1.0，明确处理动态授权、D1 并发计数、缓存 Range 切片三项风险
+- [ ] 所有者检查架构设计（DB 结构、接口、授权流程、缓存、模块依赖）后批准进入一次性开发
 - [ ] 一次性完整实现 + 统一测试 + 生产构建 + Dashboard 产物
 - [ ] 本地验收与文档一致性核查
 - [ ] 经所有者批准后创建 GitHub 仓库并推送（生产部署由所有者自行操作）
