@@ -65,8 +65,8 @@ CF-OUG = Cloudflare Open Update Gateway（Cloudflare 开源软件更新加速网
 
 - [x] 立项：目录骨架、`docs/PREMISE.md`、Hermes 项目绑定
 - [x] **只读可行性审查**：结论见上（8 项收窄全部获所有者接受）
-- [x] **整体架构设计 v1.10**：`docs/ARCHITECTURE.md`，落实 v1.0–v1.9 十轮审查共 100 项意见（T-ZOMBIE 完整释放 R 并计提 billed、I1/I2/全局字节预算与配置守卫重新核对、head_ip_quota 命名澄清、T-UPGRADE 并发测试、T-ENTRY 入站总请求闸、T-HEARTBEAT 字节预算与 B2 +3 SQL 预扣、完整字段断言与 CAS、用户 HEAD W=11、管理端 Release 单事务 1 条、D1 官方含索引写行口径的 B2 账本与保守吞吐口径、僵尸尾量运行时+SQL 联合证明、跨日活跃租约配置下调完整事务、三重组旧状态心跳 CAS、T-FINAL SQL 单租约字节约束、B1 与内部 HEAD 预检口径、T-TOPUP 公式、T-B2-RESERVE 批次上限、逐 chunk 双闸门、预占日归属、每日首请求行初始化、过期配额重置、Range 全形式与 T-UPGRADE 完整断言、304/416 统一口径、Git 独立流程、更新元数据供应链、四类预算分离、路径与路由无歧义、缓存条件请求、管理员初始化）
-- [ ] 所有者检查架构 v1.10 后批准进入一次性开发
+- [x] **整体架构设计 v1.11**：`docs/ARCHITECTURE.md`，落实 v1.0–v1.10 十一轮审查共 101 项意见（管理员配置更新事务 B2 预扣 +2 与事务归属边界、T-ZOMBIE 完整释放 R 并计提 billed、I1/I2/全局字节预算与配置守卫重新核对、head_ip_quota 命名澄清、T-UPGRADE 并发测试、T-ENTRY 入站总请求闸、T-HEARTBEAT 字节预算与 B2 +3 SQL 预扣、完整字段断言与 CAS、用户 HEAD W=11、管理端 Release 单事务 1 条、D1 官方含索引写行口径的 B2 账本与保守吞吐口径、僵尸尾量运行时+SQL 联合证明、跨日活跃租约配置下调完整事务、三重组旧状态心跳 CAS、T-FINAL SQL 单租约字节约束、B1 与内部 HEAD 预检口径、T-TOPUP 公式、T-B2-RESERVE 批次上限、逐 chunk 双闸门、预占日归属、每日首请求行初始化、过期配额重置、Range 全形式与 T-UPGRADE 完整断言、304/416 统一口径、Git 独立流程、更新元数据供应链、四类预算分离、路径与路由无歧义、缓存条件请求、管理员初始化）
+- [ ] 所有者检查架构 v1.11 后批准进入一次性开发
 - [ ] 一次性完整实现 + 统一测试 + 生产构建 + Dashboard 产物
 - [ ] 本地验收与文档一致性核查
 - [ ] 经所有者批准后创建 GitHub 仓库并推送（生产部署由所有者自行操作）

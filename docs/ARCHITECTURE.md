@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.10（2026-12-28）。基于 v1.9 审查意见修订：修正 T-ZOMBIE 为完整释放租约剩余预占 `R` 同时计提最坏尾量 `billed`，重新核对 I1/I2/全局字节预算与配置下调守卫；澄清 `head_ip_quota` 只是 `ip_quota` 的 key 类型；补全 T-UPGRADE 并发测试清单。
+> 版本 v1.11（2026-12-28）。基于 v1.10 审查意见修订：修正管理员配置更新事务的 B2 预扣为 `+2`（`budget_state` 1 + `settings` 1），补入 §5.5 写行账本并明确 T-ENTRY 预扣的事务归属边界。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 十轮审查落实索引
+### 0.2 十一轮审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -41,6 +41,7 @@
 | v1.7 审查 7 项 | §5.2 T-HEARTBEAT 字节预算 WHERE 去掉误减 delta、B1 入站计数提前至入口事务（与 T-ACQUIRE 分离）、§5.2/§5.5 用户 HEAD 全套配额写行 W=11、§3.4/§5.5 管理端 Release 单事务 1 条、§5.9 I1 分阶段守恒表述、§5.5 配置下调完整事务 SQL |
 | v1.8 审查 3 项 | §5.2 T-HEARTBEAT 的 B2 `+3` 预扣与守卫已在完整文档落实（明确标注行号）、§5.9 I1 僵尸尾量运行时联合证明、§5.2 心跳完整字段断言与 CAS、§5.5 T-ENTRY 保守预扣吞吐口径 |
 | v1.9 审查 1 P0 + 2 非阻断 | §5.2 T-ZOMBIE 完整释放 `R` 并计提 `billed`、§5.9 I1/I2/字节预算/配置守卫重新核对、§2.1 澄清 `head_ip_quota` 为 `ip_quota` key 类型、§10 T-UPGRADE 并发测试 |
+| v1.10 审查 1 P0 | §5.5 管理员配置更新事务 B2 预扣 `+1` → `+2`（`budget_state` 1 + `settings` 1），补入账本表并明确 T-ENTRY W=9 归属边界 |
 
 ---
 
@@ -679,6 +680,9 @@ UPSERT 最坏路径 = INSERT 新行（≥ UPDATE 旧行）。`lease_version`、`
 | T-ZOMBIE | budget UPDATE 1 + lease UPDATE(`state`) 2 | 3 | **+0**（≤ 预付 4） |
 | Tier C 聚合刷新 | T-B2-RESERVE 预算 UPDATE 1 + ≤1 `repo_daily_stats` UPSERT 2 + ≤2 `access_logs` INSERT 2×2=4 | 7 | **+7 / 批** |
 | 清理任务 | T-B2-RESERVE 预算 UPDATE 1 + ≤100 删除行 × 最坏每行 4（lease DELETE 上限） | ≤401 | **+min(401, 1+4×删除行数)** |
+| 管理员配置更新（T-ENTRY 之后的独立事务） | budget_state UPDATE 1 + settings UPDATE 1 | 2 | **+2** |
+
+**事务归属边界**：T-ENTRY 的 `W=9` 只覆盖 T-ENTRY 自身事务内的写行（含当日 `budget_state` 初始化与 ≤3 条业务行）；**T-ENTRY 之后每个独立事务（配置更新、T-ACQUIRE、T-HEARTBEAT、T-UPGRADE、T-B2-RESERVE）都必须在自己的事务中按上表独立预扣完整 W**，不得假定 T-ENTRY 的预扣可再次覆盖后续事务。每个事务的 `Δd1_rows_estimated` = 该事务自身「预算行 1 + 业务写行」，终态事务例外（由 T-ACQUIRE 预付）。
 
 **每次 GET 下载完整生命周期账本**：T-ENTRY `+3` + T-ACQUIRE `+15` + 每次心跳 `+3` + T-FINAL `+0`；B1 只计一次（T-ENTRY），`downloads` 只计一次（T-ACQUIRE）。
 
@@ -692,10 +696,10 @@ UPSERT 最坏路径 = INSERT 新行（≥ UPDATE 旧行）。`lease_version`、`
 ```
 claim_id = randomHex(16)
 -- 1) T-ENTRY 管理写已完成：budget_state 当日行初始化、requests+1、d1_rows_estimated += 9
--- 2) 原子预扣本次配置写（与 settings 更新同事务）
+-- 2) 原子预扣本次配置写（budget_state 1 + settings 1 = 2 写行；不得复用 T-ENTRY 的 W=9）
 UPDATE budget_state
-SET d1_rows_estimated = d1_rows_estimated + 1, last_claim_id = ?claim_id
-WHERE day = ?today AND d1_rows_estimated + 1 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
+SET d1_rows_estimated = d1_rows_estimated + 2, last_claim_id = ?claim_id
+WHERE day = ?today AND d1_rows_estimated + 2 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
 -- 3) settings 更新（下调守卫覆盖当日与所有仍有活跃租约的历史预算日）
 UPDATE settings
 SET ..., updated_at = ?now, last_claim_id = ?claim_id
@@ -899,7 +903,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 对每个事务验证 **R1 / R2 / R3** 并断言 §5.9 I1–I6：
 
-1. **B2 写行校准**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= Δd1_rows_estimated`（含主键/二级索引）；用户 HEAD 断言 W=11 覆盖 head_ip_quota + ip_day + ip_hour + token；管理端 Release 导入只返回候选、`POST /admin/releases` 单事务只写 1 条 manifest；Tier C 与清理批次不超 §5.5 上限；管理员下调 `d1_daily_write_budget`/`daily_byte_cap` 的并发测试（当日与所有有活跃租约的历史预算日、与心跳/终态并发交错）均符合守卫。
+1. **B2 写行校准**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= Δd1_rows_estimated`（含主键/二级索引）；用户 HEAD 断言 W=11 覆盖 ip_quota(head key) + ip_day + ip_hour + token；管理端 Release 导入只返回候选、`POST /admin/releases` 单事务只写 1 条 manifest；**管理员配置更新事务断言 `meta.rows_written <= 2` 且 `d1_rows_estimated` 每次 `+2`（不复用 T-ENTRY 的 W=9）**；Tier C 与清理批次不超 §5.5 上限；管理员下调 `d1_daily_write_budget`/`daily_byte_cap` 的并发测试（当日与所有有活跃租约的历史预算日、与心跳/终态并发交错）均符合守卫。
 2. **T-ENTRY / B1 无空档**：每日首请求创建预算行；**上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2**；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
 3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 15`；0 行/崩溃零部分写入；账本 `+15` 含终态预付 4。
 4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_rows_estimated` 每次 `+3` 且不超过预算**；完整字段断言（budget 侧 `bytes_out`/`d1_rows_estimated`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
