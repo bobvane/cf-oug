@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.23（2026-12-28）。基于有条件通过意见修订：区分 `cache.put()` 正常解析 `undefined` 与抛错、明确 B4 为校准目标与降级阈值而非全局硬上限、修正 If-Range 日期比较语义、消除 `T-ADMIN-LOGIN` 分类歧义。
+> 版本 v1.24（2026-12-28）。基于最终意见修订：明确 B4 为每日容量规划与单事务校准指标，非系统内部可强制执行的每日硬熔断；架构冻结候选。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 二十三审查落实索引
+### 0.2 二十四审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -54,6 +54,7 @@
 | v1.20 审查 1 P0 + 2 P1 | §5.6 Tier B 覆盖全部非 `/healthz` 入口、§2.2/§5.6 修正 WAF 计数口径、§8.2 `__Host-` Cookie 完整属性、§5.5/§10 跨日次日首笔终态初始条件证明与专项测试 |
 | v1.20 二轮审查 1 P0 + 5 P1 + 4 P2 | §5.2 写前只读权威检查、§5.6 写事务禁止同 claim 重试、§5.2/§8.2 登录 `password_epoch` CAS、§2.2 B4 读行预算、§7.1 base64url 解码后同标准校验、§5.5 吞吐量口径、§9 WAF 规则参数表、§6.4 If-Range 强校验、§7.1 字面百分号规则 |
 | 有条件通过意见 4 项 | §6.3 `cache.put()` 正常解析 vs 抛错、§2.2 B4 校准目标与降级阈值边界、§6.4 If-Range 日期语义、§5.5 `T-ADMIN-LOGIN` 单独标注 |
+| 最终意见 1 项 | §2.2/§10 B4 明确为「每日容量规划目标 + 单事务校准指标」，非每日硬熔断 |
 
 ---
 
@@ -286,7 +287,7 @@ CREATE INDEX IF NOT EXISTS idx_access_logs_ts ON access_logs(ts DESC);
 | **B1 内部准入请求预算** `worker_daily_request_cap` | **成功通过入口事务 T-ENTRY 的入站非 `/healthz` 请求数（admitted requests）** | 业务准入预算（非平台请求保护） | **每个入站请求最先执行 T-ENTRY `requests+1`**，早于任何上游预检、管理员认证、业务授权、缓存查询、Range/304 前置判定；T-ENTRY 完整提交才计入，任一条件失败则整批回滚、零 D1 写入（不消耗 B1/B2）；**内部上游 HEAD 预检不计 B1**（§2.3） | D1 不可用 → 503 fail-closed |
 | **B2 内部 D1 写行预算** `d1_daily_write_budget` | 本 Worker 全部 D1 写行（含主键/二级索引） | 全局单调累计最坏写行预扣，**按实际 UTC 写入日归属 `d1_write_ledger[?write_day]`** | 每个写事务按 §5.5 预扣完整 W（含账本表自身写入）；非终态事务额外预留 `SETTLE_W_MAX = 7 × (活跃租约数 + 本次新建租约数)` 终态余量；终态事务可用当日完整预算 | 非终态写失败 → 拒绝新写/停流；终态写由当日预留余量保障 |
 | **B3 业务下载额度** | 并发、下载次数、字节、IP/令牌配额 | 硬限制（全局原子预占） | §5.1–5.4 断言事务状态机；未知长度支持 T-TOPUP；僵尸尾量最坏计提 | 拒绝新下载，已获准下载继续 |
-| **B4 D1 读行监控与校准目标** `d1_daily_read_budget` | D1 Free 5,000,000 读行/天 | **开发阶段校准目标 + 运行时降级阈值，不是全局硬限制** | 逐事务 `meta.rows_read` 单事务上界校准（§10）与 isolate 本地累加 → Tier C 汇总；`COUNT(active_leases)` 走 `idx_leases_state` 且受 `max_concurrent_downloads` 约束；管理面板读取一律带 `LIMIT`；**不建立全局原子读行账本**（那本身需要额外 D1 写入） | 本地/监控估算达到 4,000,000（80%）时暂停 Tier C/清理并拒绝管理面板重查询，不阻断已获准下载；**单事务上界不能自动证明每日累计上界，B4 不作为平台日读行硬保护** |
+| **B4 D1 读行监控与校准目标** `d1_daily_read_budget` | D1 Free 5,000,000 读行/天 | **每日容量规划目标 + 单事务校准指标，非每日硬熔断** | 逐事务 `meta.rows_read` 单事务上界校准（§10）与 isolate 本地累加 → Tier C 汇总；`COUNT(active_leases)` 走 `idx_leases_state` 且受 `max_concurrent_downloads` 约束；管理面板读取一律带 `LIMIT`；**不建立全局原子读行账本，也不做读行预占与结算** | 本地/监控估算达到 4,000,000（80%）时暂停 Tier C/清理并拒绝管理面板重查询，不阻断已获准下载；**单事务上界不能证明每日累计上界，实际每日平台读行额度依赖 Cloudflare Dashboard 监控** |
 
 **统一初始预算（全文一致，非已验证安全阈值）**：`worker_daily_request_cap = 20,000`/天、`d1_daily_write_budget = 50,000` 写行/天（D1 Free 100,000 留 50% 余量）、`daily_byte_cap = 5 GiB`/天（按预占日）、`daily_download_cap = 5,000`/天。上线后按实测复核调整。
 
@@ -966,7 +967,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 9. **元数据与管理**：`release_manifest` 必填 sha256；PBKDF2 CPU 实测；唯一权威、Session 失效、CSRF、AI Agent 指南复制；**未认证 `/admin/*` 请求断言仅执行 T-ENTRY(W=6)、零业务表写入；认证后的 `T-ADMIN-LOGIN`/`PASSWORD`/`SETTINGS`/`REPO`/`RELEASE`/`MAINTENANCE` 各自断言 `meta.rows_written <= W`(4/4/4/5/5/4) 并独立预扣 B2**；写前预筛边界测试：`49,979 + 7 + 7×2 = 50,000` 时预筛不得提前拒绝；Free 计划上调硬上限测试：`new_d1_daily_write_budget > 60000` 或 `new_worker_daily_request_cap > 80000` 必须 R2 回滚。
 10. **路径与代理**：合法资源通过；编码绕过拒绝；Git POST 边界；HEAD 不计 B3。
 
-11. **B4 读行校准与边界安全**：逐事务统计 `meta.rows_read` 并断言不超过 B4 校准上界（`d1_daily_read_budget = 4,000,000` 为 5,000,000 的 80%），含 `COUNT(active_leases)`、写前只读权威检查、配额 UPSERT 冲突检查、管理面板 `LIMIT` 查询；**7429/超时写事务断言零同 claim 重试**，T-FINAL 调用方重读重试在 `last_claim_id` 被其他事务覆盖时仍不重复结算；**登录与改密并发断言旧密码在改密提交后不能签发新 Session**（`password_hash` + `password_epoch` CAS）；**base64url 解码后含 `../`、反斜杠、控制字符、残留 `%` 的 tag/ref 断言 403**，强 ETag/弱 ETag 的 If-Range 行为符合 §6.4。
+11. **B4 读行校准（容量规划目标，非每日硬熔断）**：逐事务统计 `meta.rows_read` 并与该事务的读行校准上界比较，用于识别高读行查询、校准查询成本与压力测试；`d1_daily_read_budget = 4,000,000` 是**每日容量规划目标（D1 Free 5,000,000 读行的 80%）**，**不是系统内部可强制执行的每日硬预算**——单事务 `meta.rows_read` 上界不能证明全天累计读行不超过 400 万，且读行计量发生在查询执行之后，不能当作事前保护。CF-OUG 不引入读行预占与结算机制；实际每日平台读行额度依赖 Cloudflare Dashboard 用量监控。测试同时覆盖：7429/超时写事务断言零同 claim 重试，T-FINAL 调用方重读重试在 `last_claim_id` 被其他事务覆盖时仍不重复结算；**登录与改密并发断言旧密码在改密提交后不能签发新 Session**（`password_hash` + `password_epoch` CAS）；**base64url 解码后含 `../`、反斜杠、控制字符、残留 `%` 的 tag/ref 断言 403**，强 ETag/弱 ETag 的 If-Range 行为符合 §6.4。
 
 ## 11. 明确不做的扩张
 
