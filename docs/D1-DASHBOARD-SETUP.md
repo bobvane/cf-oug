@@ -386,3 +386,73 @@ SELECT * FROM settings;
 4. 第六部分及以后：域名/WAF、首次验证、维护与常见问题
 
 > 再次提醒：本项目尚未完成独立非生产 Cloudflare 平台计量门禁验证，请先用于独立测试环境，不要直接用于生产。
+
+---
+
+## 七、Dashboard 五步初始化真实环境验收记录
+
+> **验收性质说明**：本节记录的是项目所有者在**真实 Cloudflare Dashboard** 中完成的图形界面实测结果；它与本地自动化测试（Miniflare/`workerd` 下的 `tests/migrations.test.js`）相互独立、互为补充。本地测试验证的是五份 SQL 与原始迁移文件的等效性；本节验证的是真实 Cloudflare D1 SQL Console 能按说明书顺利执行并得到预期结构。
+
+- **实测日期**：2026-12-28
+- **测试数据库**：独立测试数据库 `cf-oug-dashboard-test`（**非生产数据库**）
+- **操作方式**：Cloudflare Dashboard 网页图形界面，在 D1 数据库 **SQL Console** 中执行
+- **未使用的工具**：未使用 Node.js、npm、Wrangler 或本地数据库命令行
+
+### 1. 五份 SQL 文件逐一执行成功
+
+按本说明书顺序，逐一打开 GitHub 对应文件、复制纯 SQL、粘贴到 SQL Console 并执行：
+
+| 顺序 | 文件 | 实测结果 |
+|---|---|---|
+| 1 | `migrations/dashboard/01_core_tables.sql` | 执行成功，无报错 |
+| 2 | `migrations/dashboard/02_quota_tables.sql` | 执行成功，无报错 |
+| 3 | `migrations/dashboard/03_download_leases.sql` | 执行成功，无报错 |
+| 4 | `migrations/dashboard/04_release_logs.sql` | 执行成功，无报错 |
+| 5 | `migrations/dashboard/05_initial_settings.sql` | 执行成功，无报错 |
+
+### 2. 数据库结构验证成功
+
+执行本说明书第五部分的验证 SQL：
+
+```sql
+SELECT name, type
+FROM sqlite_master
+WHERE type IN ('table', 'index')
+  AND name NOT LIKE 'sqlite_%'
+ORDER BY type, name;
+```
+
+实测结果：
+
+- **12 张业务表全部存在**（与第五部分清单一致）。
+- **3 个显式索引全部存在**：`idx_access_logs_ts`、`idx_leases_heartbeat`、`idx_leases_state`。
+- Cloudflare 内部表 `_cf_KV` 存在，**不计入项目业务表**。
+- 未发现业务表或显式索引遗漏。
+
+### 3. Settings 初始化数据验证成功
+
+执行：
+
+```sql
+SELECT * FROM settings;
+```
+
+确认存在 **1 条**正确的系统初始化记录，关键默认值实测如下：
+
+| 配置 | 实测值 |
+|---|---:|
+| `worker_daily_request_cap` | `20000` |
+| `daily_download_cap` | `5000` |
+| `daily_byte_cap` | `5368709120` |
+| `d1_daily_write_budget` | `50000` |
+| `d1_daily_read_budget` | `4000000` |
+| `downloads_paused` | `0` |
+| `circuit_open` | `0` |
+
+其他字段也返回了预期默认值，与本说明书第五部分一致。
+
+### 4. 环境安全边界与验收范围
+
+- 本次实测**只使用独立测试数据库 `cf-oug-dashboard-test`**；没有部署 Worker，没有连接生产数据库，没有绑定生产域名，没有修改生产配置，也没有删除测试数据库。
+- **本记录仅证明「D1 Dashboard 五步初始化」在真实 Cloudflare 环境可用**，不代表 CF-OUG 已通过整体生产上线验收。
+- 以下门禁**仍未完成**，不得据本记录宣称已通过：失败 batch 在 Cloudflare 平台的实际 Rows written 计量、40,000 行缓冲假设、PBKDF2 100,000 次迭代在 Free 计划 CPU 限制下的可用性、初始请求/写行/字节预算复核，以及 Worker 部署与真实流量验证。
