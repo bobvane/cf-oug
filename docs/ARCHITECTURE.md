@@ -325,11 +325,11 @@ JSON `{ "error": { "code": "...", "message": "...", "retry_after": 60 } }`：`AU
 | **R2 某语句 0 行** | 任一业务条件不满足导致 UPDATE/INSERT 影响 0 行 | `tx_guard` 断言失败 → CHECK 约束错误 → **整批回滚，零部分写入** |
 | **R3 SQL/进程异常** | 语句抛错、7429、进程崩溃 | SQLite 事务回滚，零部分写入 |
 
-**`tx_guard` 机制**：`tx_guard` 表带 `CHECK (v = 0)` 且正常为空。每个多语句事务末尾追加：
+**`tx_guard` 机制**：`tx_guard` 表带 `CHECK (v = 0)` 且正常为空。每个多语句事务生成唯一随机 `txn_claim_id`，第 1 条业务语句成功时把它写入 `budget_state.last_claim_id`；事务末尾追加：
 ```sql
 INSERT INTO tx_guard (v) SELECT 1 WHERE NOT ( <success_predicate> );
 ```
-`<success_predicate>` 断言**所有前序业务语句的精确预期效果**（例如「租约已处于目标状态且预算已更新到预期值」）。任一语句 0 行 → 断言为假 → 尝试插入 `v=1` → 触发 `SQLITE_CONSTRAINT_CHECK` → `db.batch()` 整体回滚。断言为真 → 插入 0 行 → 正常提交。
+`<success_predicate>` 断言「`budget_state.last_claim_id = ?txn_claim_id`（第 1 条语句已生效）且目标租约达到预期状态（后续语句已生效）」。任一语句 0 行 → 断言为假 → 尝试插入 `v=1` → 触发 `SQLITE_CONSTRAINT_CHECK` → `db.batch()` 整体回滚。断言为真 → 插入 0 行 → 正常提交。**使用唯一 claim 标记而非绝对字节值，避免并发下其他下载改动 `bytes_out` 造成误判。**
 
 **所有业务条件统一从 `settings` 标量子查询读取**（`downloads_paused`、`circuit_open`、各类 cap 均在 `settings`），绝不在 `budget_state` 重复定义，消除 Schema 与 SQL 字段不一致。
 
@@ -348,12 +348,13 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT ( <success_predicate> );
 
 **T-HEARTBEAT（同日心跳 + 增量结算，2 条业务语句 + 断言）**：
 ```
--- 1) 预算转移
+-- 1) 预算转移（成功时写入唯一 txn_claim_id）
 UPDATE budget_state
 SET bytes_reserved = bytes_reserved - ?delta,
     bytes_out = bytes_out + ?delta,
     d1_rows_estimated = d1_rows_estimated + 3,
-    reserved_settle_writes = reserved_settle_writes
+    reserved_settle_writes = reserved_settle_writes,
+    last_claim_id = ?txn_claim_id
 WHERE day = ?day AND bytes_reserved >= ?delta
   AND d1_rows_estimated + 3 <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)
                              - reserved_settle_writes
@@ -362,17 +363,17 @@ WHERE day = ?day AND bytes_reserved >= ?delta
 
 -- 2) 租约推进（条件与 1) 的租约侧完全一致；心跳前已被清理则 0 行）
 UPDATE download_leases
-SET heartbeat_at = ?now, accounted_bytes = ?expected_accounted,
+SET heartbeat_at = ?now, accounted_bytes = accounted_bytes + ?delta,
     reserved_bytes = reserved_bytes - ?delta,
     total_accounted_bytes = total_accounted_bytes + ?delta
 WHERE lease_id=? AND state='active' AND reserved_bytes >= ?delta
   AND heartbeat_at >= ?zombie_cutoff
 
--- 3) 断言：两条业务语句的效果都必须出现
+-- 3) 断言：两条业务语句的效果都必须出现（不依赖绝对字节值，并发安全）
 INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
-  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND bytes_out = ?expected_bytes_out)
+  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND last_claim_id=?txn_claim_id)
   AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
-              AND accounted_bytes = ?expected_accounted AND heartbeat_at = ?now)
+              AND heartbeat_at = ?now)
 )
 ```
 - R2（0 行：B2 不足、预算不足、租约已过期/被清理）→ 断言失败 → 整批回滚 → 客户端 `lease_active=false` 立即停流；
@@ -386,7 +387,8 @@ SET bytes_reserved = MAX(0, bytes_reserved - ?reserved_remaining),
     bytes_out = bytes_out + ?final_delta,
     downloads_active = MAX(0, downloads_active - 1),
     d1_rows_estimated = d1_rows_estimated + 3,
-    reserved_settle_writes = MAX(0, reserved_settle_writes - 3)
+    reserved_settle_writes = MAX(0, reserved_settle_writes - 3),
+    last_claim_id = ?txn_claim_id
 WHERE day = ?day AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active')
 
 -- 2) 租约终结
@@ -394,8 +396,9 @@ UPDATE download_leases SET state='settled', heartbeat_at=?now
 WHERE lease_id=? AND state='active'
 
 -- 3) 断言
-INSERT INTO tx_guard (v) SELECT 1 WHERE NOT EXISTS (
-  SELECT 1 FROM download_leases WHERE lease_id=? AND state='settled'
+INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
+  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND last_claim_id=?txn_claim_id)
+  AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='settled' AND heartbeat_at=?now)
 )
 ```
 任何 0 行或异常 → 整批回滚、零部分提交；重复调用（已 settled）两条业务语句均 0 行 → 断言触发回滚（零写入），幂等。
@@ -407,7 +410,8 @@ UPDATE budget_state
 SET bytes_reserved = MAX(0, bytes_reserved - ?reserved_bytes),
     downloads_active = MAX(0, downloads_active - 1),
     d1_rows_estimated = d1_rows_estimated + 3,
-    reserved_settle_writes = MAX(0, reserved_settle_writes - 3)
+    reserved_settle_writes = MAX(0, reserved_settle_writes - 3),
+    last_claim_id = ?txn_claim_id
 WHERE day = ?day AND EXISTS (
   SELECT 1 FROM download_leases WHERE lease_id=? AND state='active' AND heartbeat_at < ?zombie_cutoff
 )
@@ -417,8 +421,9 @@ UPDATE download_leases SET state='expired'
 WHERE lease_id=? AND state='active' AND heartbeat_at < ?zombie_cutoff
 
 -- 3) 断言
-INSERT INTO tx_guard (v) SELECT 1 WHERE NOT EXISTS (
-  SELECT 1 FROM download_leases WHERE lease_id=? AND state='expired'
+INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
+  EXISTS (SELECT 1 FROM budget_state WHERE day=?day AND last_claim_id=?txn_claim_id)
+  AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='expired')
 )
 ```
 若心跳已刷新 `heartbeat_at`，两条均 0 行、断言回滚，**不释放任何预算**；原竞态消除。
@@ -487,7 +492,8 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 1) INSERT INTO budget_state (day) VALUES (?new_day) ON CONFLICT(day) DO NOTHING
 2) UPDATE budget_state
    SET bytes_out = bytes_out + ?old_day_bytes,
-       bytes_reserved = MAX(0, bytes_reserved - ?old_remaining_reserve)
+       bytes_reserved = MAX(0, bytes_reserved - ?old_remaining_reserve),
+       last_claim_id = ?txn_claim_id_a
    WHERE day=?old_day
      AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active'
                  AND day=?old_day AND heartbeat_at >= ?zombie_cutoff)
@@ -495,7 +501,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
    SET accounted_bytes = ?old_day_bytes,
        total_accounted_bytes = total_accounted_bytes + ?old_day_bytes
    WHERE lease_id=? AND state='active' AND day=?old_day AND heartbeat_at >= ?zombie_cutoff
-4) 断言：新日行存在、旧日 bytes_out 达预期、租约 accounted_bytes 达预期
+4) 断言：新日行存在、旧日行 last_claim_id=?txn_claim_id_a、租约 state='active' 且 accounted_bytes=?old_day_bytes
 ```
 T-DAY-A 的 R2（例如租约已被并发清理）→ 回滚，不重复结算。
 
@@ -527,11 +533,12 @@ T-DAY-A 的 R2（例如租约已被并发清理）→ 回滚，不重复结算�
 
 **T-DAY-C（T-DAY-B 的 R2 失败分支：原子终止，旧日结算已在 T-DAY-A 提交）**：
 ```
-1) UPDATE budget_state SET downloads_active = MAX(0, downloads_active - 1)
+1) UPDATE budget_state SET downloads_active = MAX(0, downloads_active - 1),
+   last_claim_id = ?txn_claim_id_c
    WHERE day=?old_day AND EXISTS (SELECT 1 FROM download_leases WHERE lease_id=? AND state='active' AND day=?old_day)
 2) UPDATE download_leases SET state='expired'
    WHERE lease_id=? AND state='active' AND day=?old_day
-3) 断言：租约 state='expired'
+3) 断言：旧日行 last_claim_id=?txn_claim_id_c 且租约 state='expired'
 ```
 新日预算行不存在 → T-DAY-A 步骤 1 幂等初始化；新日预占失败 → T-DAY-C 释放并发名额并终止流，旧日已传字节与剩余预占在 T-DAY-A 已如实结算。
 
