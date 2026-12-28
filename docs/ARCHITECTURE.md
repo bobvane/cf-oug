@@ -1,4 +1,4 @@
-# CF-OUG 架构（v2 极简版）
+# CF-OUG 架构（v2.1：KV 持久化仓库白名单）
 
 ## 定位
 
@@ -9,40 +9,64 @@
 | 项目 | 决策 |
 |---|---|
 | 数据库 | **无 D1、无 SQL、无迁移、无写入账本、无事务预占** |
-| 配置来源 | Cloudflare Worker Variables / Secrets（见下表） |
-| 管理界面 | 仅 `/admin` 只读状态页，HTTP Basic Auth，无 Session / Cookie / CSRF |
-| 代码形态 | 单 Worker，ES module，零运行时依赖，构建产物 `dist/worker.js` 约 22 KiB |
-| 文件结构 | `src/` 6 个文件（`index`、`config`、`auth`、`limit`、`proxy`、`response`） |
+| 仓库白名单 | **Cloudflare KV（Binding `REPO_KV`）唯一权威**；单 key `allowed_repos`，Value 为规范化 `owner/repo` 字符串 JSON 数组 |
+| 配置来源 | 其余配置来自 Worker Variables / Secrets（`TOKEN_SECRET`、`ADMIN_PASSWORD_HASH`、限流阈值等） |
+| 管理界面 | `/admin` Web 页面，可查看/添加/删除仓库；浏览器原生 Basic Auth，无 Session / Cookie / CSRF Token |
+| 代码形态 | 单 Worker，ES module，零运行时依赖，构建产物 `dist/worker.js` 约 31 KiB |
+| 文件结构 | `src/` 8 个文件（`index`、`config`、`auth`、`limit`、`proxy`、`repos`、`admin`、`response`） |
+
+## 为什么用 KV 而不是 D1
+
+- 需求只是持久化一个很小的仓库名列表，KV 的键值读写足够，无需 SQL、建表、迁移或事务。
+- 部署只需创建一个 KV Namespace 并绑定，普通用户不用接触数据库概念。
+- KV 不承担精确配额计量或事务，预算/限流仍是 isolate 内近似值（见下文）。
+
+## KV 数据结构与安全边界
+
+- Key：`allowed_repos`（`src/repos.js` 中 `REPO_KV_KEY`）。
+- Value：`["bobvane/cf-oug","bobvane/hongguo-tv"]`（小写规范化、去重、排序）。
+- 输入仅接受 `https://github.com/{owner}/{repo}`（可选末尾 `/`），拒绝非 GitHub 主机、HTTP、查询参数、片段、额外路径、点段与非法字符。
+- 读取失败、格式无效或 `REPO_KV` 未绑定时**默认拒绝所有下载**，不放宽白名单，不静默覆盖原有配置。
+- 写入失败向管理员返回明确错误（503），缓存失效，不改变已有白名单。
+- 短缓存：5 秒（`REPO_CACHE_TTL_MS`），仅缓存成功读取结果；管理员增删成功时**立即同步更新当前 isolate 缓存**；其他 isolate 最多 5 秒收敛。缓存永不因错误而放宽权限。
 
 ## 配置（Variables / Secrets）
 
 | 名称 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `ALLOWED_REPOS` | Variable | 是 | 逗号/空格分隔的 `owner/repo` 白名单 |
+| `REPO_KV` | KV Binding | 是 | 绑定 KV Namespace，保存仓库白名单 |
 | `TOKEN_SECRET` | Secret | 是 | ≥32 字节随机串，签发 HMAC 短期令牌 |
-| `ADMIN_PASSWORD_HASH` | Secret | 否 | 管理员 Basic Auth 的 PBKDF2 哈希；未设置则 `/admin` 返回 503 |
-| `RATE_LIMIT_PER_MIN` | Variable | 否 | 单 IP 每分钟请求上限，默认 60 |
-| `RATE_LIMIT_PER_HOUR` | Variable | 否 | 单 IP 每小时请求上限，默认 600 |
+| `ADMIN_PASSWORD_HASH` | Secret | 是（管理页面） | 管理员 Basic Auth 的 PBKDF2 哈希；未设置则 `/admin` 返回 503 |
+| `RATE_LIMIT_PER_MIN` | Variable | 否 | 单 IP 每分钟上限，默认 60 |
+| `RATE_LIMIT_PER_HOUR` | Variable | 否 | 单 IP 每小时上限，默认 600 |
 | `DOWNLOAD_DAILY_BYTE_BUDGET` | Variable | 否 | 每日字节预算，默认 5368709120（5 GiB） |
-| `GITHUB_TOKEN` | Secret | 否 | 可选 GitHub PAT，仅用于提高上游限流余量 |
+| `GITHUB_TOKEN` | Secret | 否 | 可选 GitHub PAT，提高上游限流余量 |
+
+`ALLOWED_REPOS` 已彻底移除，KV 是仓库白名单唯一来源。
 
 ## 接口与流程
 
-- `GET /healthz`：纯文本 `ok`，不鉴权、不限流。
-- `GET /v1/status`：公开只读 JSON（协议版本、白名单、当前限制）。
-- `POST /v1/auth/token`：`{"scope":"repo:owner/repo"}` 或 `{"scope":"asset:owner/repo/tag/asset"}`，校验白名单后签发 15 分钟 HMAC-SHA256 令牌；单 IP 20 次/小时。
-- `GET /admin`：Basic Auth + `ADMIN_PASSWORD_HASH`，只读状态页（白名单、限制、当前 isolate 近似计数）。
+- `GET /healthz`：`ok`，不鉴权、不限流。
+- `GET /v1/status`：公开只读 JSON（协议版本、当前限制），不暴露白名单。
+- `POST /v1/auth/token`：`{"scope":"repo:owner/repo"}` 或 `{"scope":"asset:owner/repo/tag/asset"}`，按 KV 白名单校验后签发 15 分钟 HMAC-SHA256 令牌；单 IP 20 次/小时。
+- `GET /admin`：浏览器原生 Basic Auth；展示仓库列表、添加表单、删除按钮与运行状态；POST 写操作同时校验同源（`Origin` / `Sec-Fetch-Site`）。
+  - `POST /admin/repos`：添加仓库（表单或 JSON）。
+  - `POST /admin/repos/delete`：删除仓库（表单或 JSON）。
+  - `GET /admin/repos`：JSON 列出当前白名单。
 - `/gh/...` 代理：Release 附件、Raw、Codeload（ZIP/TAR.GZ）、只读 Git（`git-upload-pack`）。
-  - 校验：路径段一次解码 + 拒绝 `.`/`..`/残留 `%XX`/控制字符/反斜杠；base64url 解码后逐段复用同一校验；`owner/repo` 严格正则并小写归一；白名单检查；Bearer 令牌与 scope 匹配。
-  - 限流：单 IP 每分钟/每小时近似计数；每日字节预算按上游 HEAD `Content-Length` 预占；Git 未知长度预占 32 MiB。
-  - 上游：精确 HTTPS 主机白名单，`redirect: 'manual'` 最多 5 跳，签名资产主机仅允许来自已授权 Release 下载链；隐藏 `Location` 与签名参数；不转发客户端 `Authorization`。
-  - Range：透传单段 `Range`，206 校验 `Content-Range`，越界返回 416；流式转发不整包缓冲。
-  - 错误：统一 JSON `{"error":{"code","message"}}`（400/401/403/404/416/429/502/503）。
+  - 所有下载入口统一经 `store.has(owner, repo)` 读取 KV 白名单，异常默认拒绝。
+  - 路径段一次解码 + 拒绝 `.`/`..`/残留 `%XX`/控制字符/反斜杠；base64url 解码后逐段复用同一校验。
+  - 单 IP 频率与每日字节近似限流；上游 HEAD 预检用于前置 416 与字节预占。
+  - 精确 HTTPS 主机白名单，`redirect: 'manual'` 最多 5 跳，签名资产主机仅允许来自已授权 Release 下载链；隐藏 `Location` 与签名参数。
+  - 单段 Range 透传、206 校验 `Content-Range`、416；流式转发不整包缓冲。
+  - 统一 JSON 错误响应（400/401/403/404/416/429/502/503）。
 
 ## 诚实边界
 
-无数据库意味着**无法做到跨 isolate 全局精确计量**：限流计数与字节预算只存在于当前 Worker isolate 内存中，重启、多 isolate 或分布式来源下均为近似值。Cloudflare Free 账户额度（Workers 100,000 请求/天、D1 不相关）仍需通过 Dashboard 监控，并建议在边缘配置一条 WAF 速率规则作为前置防护。本 Worker 不能保证在平台额度耗尽前先触发内部限制。
+无数据库指无 SQL/事务数据库；KV 仅存白名单。限流计数与字节预算只在当前 Worker isolate 内存中近似生效，无法跨 isolate 全局精确计量，也不能保证先于 Cloudflare Free 账户额度耗尽触发。请保留 Cloudflare Dashboard 用量监控，并建议配置一条 WAF 速率规则作为前置防护。
 
-## 明确取消的旧功能
+动态令牌用于提高滥用成本，不证明客户端是官方 App。管理员 `/admin` 采用浏览器原生 Basic Auth（浏览器弹窗输入，用户名任意、密码为管理员密码），没有页面内登录表单，也没有复杂 Session/Cookie/CSRF 系统。
 
-D1 与全部 SQL 迁移、五步 Dashboard 初始化、写入账本/事务预占/租约/心跳/僵尸结算、复杂配额表、管理员 Session/Cookie/CSRF/password_epoch、更新清单数据库、完整管理后台、Tier B/C、缓存命中统计。
+## 明确不做
+
+D1、SQL、迁移、预算账本/事务预占、复杂 Session/Cookie/CSRF、多层权限、更新清单数据库、缓存统计、Tier B/C、高并发优化。

@@ -7,35 +7,18 @@ var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "release-assets.githubusercontent.com",
   "objects.githubusercontent.com"
 ]);
-var SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 function positiveInt(raw, fallback) {
   const n = Number(raw);
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
-function parseRepos(raw) {
-  const out = /* @__PURE__ */ new Set();
-  for (const item of String(raw || "").split(/[\s,;]+/)) {
-    const s = item.trim().toLowerCase();
-    if (!s) continue;
-    const [owner, repo, extra] = s.split("/");
-    if (extra || !SAFE_NAME.test(owner || "") || !SAFE_NAME.test(repo || "")) continue;
-    if (owner === "." || owner === ".." || repo === "." || repo === "..") continue;
-    out.add(`${owner}/${repo}`);
-  }
-  return [...out].sort();
-}
 function getConfig(env) {
   return {
-    allowedRepos: parseRepos(env.ALLOWED_REPOS),
     tokenSecret: env.TOKEN_SECRET || "",
     adminPasswordHash: env.ADMIN_PASSWORD_HASH || "",
     ratePerMin: positiveInt(env.RATE_LIMIT_PER_MIN, 60),
     ratePerHour: positiveInt(env.RATE_LIMIT_PER_HOUR, 600),
     dailyByteBudget: positiveInt(env.DOWNLOAD_DAILY_BYTE_BUDGET, 5368709120)
   };
-}
-function isRepoAllowed(cfg, owner, repo) {
-  return cfg.allowedRepos.includes(`${owner.toLowerCase()}/${repo.toLowerCase()}`);
 }
 
 // src/response.js
@@ -260,6 +243,231 @@ function createLimiter() {
   };
 }
 
+// src/repos.js
+var REPO_KV_KEY = "allowed_repos";
+var REPO_CACHE_TTL_MS = 5e3;
+var NAME = /^[A-Za-z0-9._-]+$/;
+function parseGithubRepoUrl(input, { allowShort = false } = {}) {
+  const s = String(input || "").trim();
+  if (!s || /[\s?#\\]/.test(s) || s.includes("%")) {
+    throw fail("BAD_REQUEST", 400, "\u8BF7\u8F93\u5165\u6807\u51C6 GitHub \u4ED3\u5E93\u5730\u5740\uFF1Ahttps://github.com/{owner}/{repo}");
+  }
+  if (allowShort && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(s)) {
+    const [owner2, repo2] = s.toLowerCase().split("/");
+    if (owner2 !== "." && owner2 !== ".." && repo2 !== "." && repo2 !== "..") return `${owner2}/${repo2}`;
+  }
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    throw fail("BAD_REQUEST", 400, "\u65E0\u6548 URL\uFF0C\u8BF7\u8F93\u5165 https://github.com/{owner}/{repo}");
+  }
+  if (u.protocol !== "https:" || u.hostname !== "github.com" || u.port || u.username || u.password) {
+    throw fail("BAD_REQUEST", 400, "\u4EC5\u63A5\u53D7 https://github.com/{owner}/{repo}");
+  }
+  const parts = u.pathname.replace(/\/+$/, "").split("/").filter(Boolean);
+  if (parts.length !== 2) throw fail("BAD_REQUEST", 400, "\u5730\u5740\u5FC5\u987B\u53EA\u5305\u542B owner/repo \u4E24\u6BB5\uFF0C\u4E0D\u80FD\u6709\u989D\u5916\u8DEF\u5F84");
+  const [owner, repo] = parts.map((p) => p.toLowerCase());
+  for (const seg of [owner, repo]) {
+    if (!NAME.test(seg) || seg === "." || seg === ".." || seg.length > 100) {
+      throw fail("BAD_REQUEST", 400, "owner/repo \u542B\u6709\u975E\u6CD5\u5B57\u7B26\u6216\u70B9\u6BB5");
+    }
+  }
+  return `${owner}/${repo}`;
+}
+function validKey(v) {
+  if (typeof v !== "string") return false;
+  const parts = v.split("/");
+  return parts.length === 2 && parts.every((p) => NAME.test(p) && p === p.toLowerCase() && p !== "." && p !== ".." && p.length <= 100);
+}
+function createRepoStore(env) {
+  const kv = env.REPO_KV;
+  let cached = null;
+  async function list({ force = false } = {}) {
+    if (!kv) throw fail("CONFIG_ERROR", 503, "REPO_KV \u672A\u7ED1\u5B9A\uFF1B\u5DF2\u9ED8\u8BA4\u62D2\u7EDD\u6240\u6709\u4ED3\u5E93");
+    if (!force && cached && cached.expiresAt > Date.now()) return cached.repos;
+    let raw;
+    try {
+      raw = await kv.get(REPO_KV_KEY);
+    } catch {
+      throw fail("CONFIG_ERROR", 503, "KV \u8BFB\u53D6\u5931\u8D25\uFF1B\u5DF2\u9ED8\u8BA4\u62D2\u7EDD\u6240\u6709\u4ED3\u5E93\uFF0C\u672A\u653E\u5BBD\u767D\u540D\u5355");
+    }
+    let repos = [];
+    if (raw !== null && raw !== void 0 && raw !== "") {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed) || !parsed.every(validKey)) throw new Error("invalid whitelist");
+        repos = [...new Set(parsed)].sort();
+      } catch {
+        throw fail("CONFIG_ERROR", 503, "KV \u767D\u540D\u5355\u683C\u5F0F\u65E0\u6548\uFF1B\u5DF2\u9ED8\u8BA4\u62D2\u7EDD\u6240\u6709\u4ED3\u5E93\uFF0C\u8BF7\u68C0\u67E5 " + REPO_KV_KEY);
+      }
+    }
+    cached = { repos, expiresAt: Date.now() + REPO_CACHE_TTL_MS };
+    return repos;
+  }
+  async function write(repos) {
+    try {
+      await kv.put(REPO_KV_KEY, JSON.stringify(repos));
+    } catch {
+      cached = null;
+      throw fail("CONFIG_ERROR", 503, "KV \u5199\u5165\u5931\u8D25\uFF1B\u767D\u540D\u5355\u672A\u53D8\u66F4\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
+    }
+    cached = { repos: [...repos], expiresAt: Date.now() + REPO_CACHE_TTL_MS };
+    return repos;
+  }
+  return {
+    list,
+    async has(owner, repo) {
+      const key = `${String(owner).toLowerCase()}/${String(repo).toLowerCase()}`;
+      return (await list()).includes(key);
+    },
+    async add(input) {
+      const key = parseGithubRepoUrl(input);
+      const cur = await list();
+      if (cur.includes(key)) return { key, repos: cur, duplicate: true };
+      const next = [...cur, key].sort();
+      await write(next);
+      return { key, repos: next, duplicate: false };
+    },
+    async remove(input) {
+      const key = parseGithubRepoUrl(input, { allowShort: true });
+      const cur = await list();
+      if (!cur.includes(key)) return { key, repos: cur, removed: false };
+      const next = cur.filter((x) => x !== key);
+      await write(next);
+      return { key, repos: next, removed: true };
+    }
+  };
+}
+
+// src/admin.js
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+function checkSameOrigin(request) {
+  const site = request.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin" && site !== "none") return false;
+  const origin = request.headers.get("origin");
+  if (origin && origin !== new URL(request.url).origin) return false;
+  return true;
+}
+async function readRepoInput(request) {
+  const ct = request.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    const b = await request.json();
+    return String(b?.repo || "");
+  }
+  const fd = await request.formData();
+  return String(fd.get("repo") || "");
+}
+function page({ repos, error, message, cfg, stats }) {
+  const list = (repos || []).map((r) => `<li><code>https://github.com/${esc(r)}</code>
+    <form method="post" action="/admin/repos/delete" style="display:inline">
+      <input type="hidden" name="repo" value="${esc(r)}"><button type="submit">\u5220\u9664</button>
+    </form></li>`).join("") || '<li class="m">\u6682\u65E0\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93</li>';
+  const notice = error ? `<p class="err">\u9519\u8BEF\uFF1A${esc(error)}</p>` : message ? `<p class="ok">${esc(message)}</p>` : "";
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CF-OUG \u7BA1\u7406\u9762\u677F</title><style>
+body{font:14px/1.6 system-ui;background:#0f172a;color:#e2e8f0;padding:24px;max-width:820px}
+h1{font-size:20px}section{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:16px;margin-bottom:16px}
+input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0}
+button{cursor:pointer;background:#2563eb;border-color:#2563eb}button:hover{background:#1d4ed8}
+li{margin:8px 0}.m{color:#94a3b8}.err{color:#fca5a5}.ok{color:#86efac}pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:6px}
+</style><body>
+<h1>CF-OUG \u7BA1\u7406\u9762\u677F <span class="m">v${esc(PROTOCOL_VERSION)}</span></h1>
+<p class="m">\u767B\u5F55\u65B9\u5F0F\uFF1A\u6D4F\u89C8\u5668\u539F\u751F Basic Auth\uFF08\u7528\u6237\u540D\u4EFB\u610F\uFF0C\u5BC6\u7801\u4E3A\u7BA1\u7406\u5458\u5BC6\u7801\uFF09\u3002\u65E0\u9700\u6570\u636E\u5E93\u6216 SQL\u3002</p>
+${notice}
+<section><h2>\u6DFB\u52A0 GitHub \u4ED3\u5E93</h2>
+<form method="post" action="/admin/repos">
+  <input name="repo" size="52" placeholder="https://github.com/owner/repo" required>
+  <button type="submit">\u6DFB\u52A0</button>
+</form></section>
+<section><h2>\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93\uFF08${(repos || []).length}\uFF09</h2><ul>${list}</ul></section>
+<section><h2>\u8FD0\u884C\u72B6\u6001\uFF08\u8FD1\u4F3C\u503C\uFF09</h2><pre>${esc(JSON.stringify({
+    limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
+    isolate_stats: stats
+  }, null, 2))}</pre></section></body></html>`;
+}
+function respond(request, body, status, message, error) {
+  const wantsJson = (request.headers.get("accept") || "").includes("application/json") || (request.headers.get("content-type") || "").includes("application/json");
+  if (wantsJson) {
+    if (error) return json({ error: { code: "ADMIN_ERROR", message: error } }, status);
+    return json({ ok: true, message }, 200);
+  }
+  if (error) return new Response(page({ error, cfg: body.cfg, stats: body.stats }), {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+  });
+  return new Response(null, {
+    status: 303,
+    headers: { location: `/admin?msg=${encodeURIComponent(message)}` }
+  });
+}
+function adminError(request, ctx, e) {
+  const status = e?.status || 500;
+  const message = e?.message || "\u64CD\u4F5C\u5931\u8D25";
+  const wantsJson = (request.headers.get("accept") || "").includes("application/json") || (request.headers.get("content-type") || "").includes("application/json");
+  if (wantsJson) return json({ error: { code: e?.code || "ADMIN_ERROR", message } }, status);
+  return new Response(page({ ...ctx, error: message }), {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+  });
+}
+async function handleAdmin(request, env, cfg, store, path, url, nowSec, limiter2) {
+  await requireAdmin(request, cfg);
+  const stats = limiter2.stats(nowSec);
+  const ctx = { cfg, stats };
+  if (path === "/admin/repos" && request.method === "GET") {
+    return json({ repos: await store.list() });
+  }
+  if (path === "/admin/repos" && request.method === "POST") {
+    if (!checkSameOrigin(request)) throw fail("PATH_FORBIDDEN", 403, "Cross-origin admin write rejected");
+    try {
+      const input = await readRepoInput(request);
+      const res = await store.add(input);
+      return respond(
+        request,
+        ctx,
+        200,
+        res.duplicate ? `${res.key} \u5DF2\u5B58\u5728\uFF0C\u672A\u91CD\u590D\u6DFB\u52A0` : `\u5DF2\u6DFB\u52A0 ${res.key}`
+      );
+    } catch (e) {
+      return adminError(request, ctx, e);
+    }
+  }
+  if (path === "/admin/repos/delete" && request.method === "POST") {
+    if (!checkSameOrigin(request)) throw fail("PATH_FORBIDDEN", 403, "Cross-origin admin write rejected");
+    try {
+      const input = await readRepoInput(request);
+      const res = await store.remove(input);
+      return respond(
+        request,
+        ctx,
+        200,
+        res.removed ? `\u5DF2\u5220\u9664 ${res.key}` : `${res.key} \u4E0D\u5728\u5217\u8868\u4E2D`
+      );
+    } catch (e) {
+      return adminError(request, ctx, e);
+    }
+  }
+  if (path === "/admin" && request.method === "GET") {
+    let repos;
+    try {
+      repos = await store.list();
+    } catch (e) {
+      return new Response(page({ ...ctx, error: e.message }), {
+        status: 503,
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+    return new Response(page({ ...ctx, repos, message: url.searchParams.get("msg") || "" }), {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+    });
+  }
+  throw fail("NOT_FOUND", 404, "Admin endpoint not found");
+}
+
 // src/proxy.js
 var RESIDUAL_PERCENT = /%[0-9A-Fa-f]{2}/;
 var CONTROL = /[\x00-\x1f\x7f]/;
@@ -450,7 +658,7 @@ function parseRoute(path) {
   }
   return null;
 }
-async function targetFor(route, owner, repo, cfg) {
+async function targetFor(route, owner, repo) {
   if (route.kind === "release") {
     const tag = decodeB64uRef(route.b64Tag);
     const asset = validateSegment(route.assetRaw);
@@ -484,13 +692,13 @@ async function targetFor(route, owner, repo, cfg) {
     scope: buildScope(owner, repo)
   };
 }
-async function proxyDownload(request, env, cfg, route, ip, nowSec) {
+async function proxyDownload(request, env, cfg, store, route, ip, nowSec) {
   if (request.headers.get("upgrade")) throw fail("PATH_FORBIDDEN", 403, "Upgrade forbidden");
   const { owner, repo } = validateOwnerRepo(route.owner, route.repo);
-  if (!isRepoAllowed(cfg, owner, repo)) throw fail("REPO_NOT_ALLOWED", 403, "Repository not in whitelist");
+  if (!await store.has(owner, repo)) throw fail("REPO_NOT_ALLOWED", 403, "Repository not in whitelist");
   route._request = request;
   route._requestUrl = request.url;
-  const { url, scope } = await targetFor(route, owner, repo, cfg);
+  const { url, scope } = await targetFor(route, owner, repo);
   await requireToken(cfg, request, scope, nowSec);
   limiter.check(ip, cfg, nowSec);
   let bodyForGit;
@@ -526,7 +734,7 @@ async function proxyDownload(request, env, cfg, route, ip, nowSec) {
   }
   const headers = responseHeaders(up);
   headers.set("cache-control", "no-store");
-  const streamed = countBytes(up.body, (n) => {
+  const streamed = countBytes(up.body, () => {
   });
   return new Response(streamed, { status: up.status, headers });
 }
@@ -534,6 +742,7 @@ var index_default = {
   async fetch(request, env) {
     try {
       const cfg = getConfig(env);
+      const store = createRepoStore(env);
       const ip = clientIp(request);
       const nowSec = Math.floor(Date.now() / 1e3);
       const url = new URL(request.url);
@@ -545,7 +754,6 @@ var index_default = {
         return json({
           protocol_version: PROTOCOL_VERSION,
           ok: true,
-          repos: cfg.allowedRepos,
           limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget }
         });
       }
@@ -564,30 +772,19 @@ var index_default = {
           throw fail("BAD_REQUEST", 400, "scope must be repo:owner/repo or asset:owner/repo/tag/asset");
         }
         const segs = rest.split("/").filter(Boolean);
-        if (!isRepoAllowed(cfg, segs[0], segs[1]) || segs.length < (kind === "asset" ? 4 : 2)) {
+        if (!await store.has(segs[0], segs[1]) || segs.length < (kind === "asset" ? 4 : 2)) {
           throw fail("REPO_NOT_ALLOWED", 403, "Scope repo not in whitelist");
         }
         const issued = await issueToken(cfg.tokenSecret, scope, nowSec, 900);
         return json({ token: issued.token, expires_in: 900, scope });
       }
-      if (path === "/admin" && request.method === "GET") {
-        await requireAdmin(request, cfg);
-        const stats = limiter.stats(nowSec);
-        const page = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CF-OUG Admin</title>
-<style>body{font:14px/1.6 system-ui;background:#0f172a;color:#e2e8f0;padding:24px}pre{background:#1e293b;padding:16px;border-radius:8px}</style>
-<h1>CF-OUG \u72B6\u6001\uFF08\u53EA\u8BFB\uFF09</h1><pre>${JSON.stringify({
-          protocol_version: PROTOCOL_VERSION,
-          allowed_repos: cfg.allowedRepos,
-          limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
-          isolate_stats: stats,
-          note: "\u65E0\u6570\u636E\u5E93\uFF1B\u9650\u6D41\u4E0E\u5B57\u8282\u9884\u7B97\u4E3A\u5F53\u524D isolate \u5185\u7684\u8FD1\u4F3C\u503C\uFF0C\u975E\u5168\u5C40\u7CBE\u786E\u8BA1\u91CF\u3002"
-        }, null, 2)}</pre>`;
-        return new Response(page, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+      if (path === "/admin" || path.startsWith("/admin/")) {
+        return await handleAdmin(request, env, cfg, store, path, url, nowSec, limiter);
       }
       const route = parseRoute(path);
       if (!route) throw fail("NOT_FOUND", 404, "Not found");
       if (!["GET", "HEAD", "POST"].includes(request.method)) throw fail("BAD_REQUEST", 400, "Method not allowed");
-      return await proxyDownload(request, env, cfg, route, ip, nowSec);
+      return await proxyDownload(request, env, cfg, store, route, ip, nowSec);
     } catch (e) {
       return handleError(e);
     }

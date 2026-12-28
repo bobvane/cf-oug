@@ -1,9 +1,11 @@
-// CF-OUG v2 — 极简个人 GitHub 下载加速 Worker（零数据库、零运行时依赖）
+// CF-OUG v2.1 — 极简个人 GitHub 下载加速 Worker（KV 白名单、零 D1、零运行时依赖）
 
-import { getConfig, isRepoAllowed, PROTOCOL_VERSION } from './config.js';
+import { getConfig, PROTOCOL_VERSION } from './config.js';
 import { json, fail, handleError } from './response.js';
-import { issueToken, verifyToken, scopeMatches, requireAdmin } from './auth.js';
+import { issueToken, verifyToken, scopeMatches } from './auth.js';
 import { createLimiter } from './limit.js';
+import { createRepoStore } from './repos.js';
+import { handleAdmin } from './admin.js';
 import {
   validateSegment, decodeB64uRef, validateOwnerRepo, buildScope,
   fetchUpstream, normalizeRange, verify206, countBytes, responseHeaders,
@@ -46,7 +48,7 @@ function parseRoute(path) {
   return null;
 }
 
-async function targetFor(route, owner, repo, cfg) {
+async function targetFor(route, owner, repo) {
   if (route.kind === 'release') {
     const tag = decodeB64uRef(route.b64Tag);
     const asset = validateSegment(route.assetRaw);
@@ -81,13 +83,14 @@ async function targetFor(route, owner, repo, cfg) {
   };
 }
 
-async function proxyDownload(request, env, cfg, route, ip, nowSec) {
+async function proxyDownload(request, env, cfg, store, route, ip, nowSec) {
   if (request.headers.get('upgrade')) throw fail('PATH_FORBIDDEN', 403, 'Upgrade forbidden');
   const { owner, repo } = validateOwnerRepo(route.owner, route.repo);
-  if (!isRepoAllowed(cfg, owner, repo)) throw fail('REPO_NOT_ALLOWED', 403, 'Repository not in whitelist');
+  // 所有下载入口统一从 KV 白名单判断；KV 异常默认拒绝
+  if (!(await store.has(owner, repo))) throw fail('REPO_NOT_ALLOWED', 403, 'Repository not in whitelist');
   route._request = request;
   route._requestUrl = request.url;
-  const { url, scope } = await targetFor(route, owner, repo, cfg);
+  const { url, scope } = await targetFor(route, owner, repo);
   await requireToken(cfg, request, scope, nowSec);
   limiter.check(ip, cfg, nowSec);
 
@@ -98,7 +101,6 @@ async function proxyDownload(request, env, cfg, route, ip, nowSec) {
     bodyForGit = buf;
   }
 
-  // 已知长度：上游 HEAD 预检用于前置 416 与字节预算（Git 未知长度除外）
   let fullLength = null;
   if (route.kind !== 'git' || request.method === 'HEAD') {
     const headReq = new Request(url, { method: 'HEAD' });
@@ -130,7 +132,7 @@ async function proxyDownload(request, env, cfg, route, ip, nowSec) {
   }
   const headers = responseHeaders(up);
   headers.set('cache-control', 'no-store');
-  const streamed = countBytes(up.body, n => { /* 已按预占计费；此处仅消费流，不整包缓冲 */ });
+  const streamed = countBytes(up.body, () => {});
   return new Response(streamed, { status: up.status, headers });
 }
 
@@ -138,6 +140,7 @@ export default {
   async fetch(request, env) {
     try {
       const cfg = getConfig(env);
+      const store = createRepoStore(env);
       const ip = clientIp(request);
       const nowSec = Math.floor(Date.now() / 1000);
       const url = new URL(request.url);
@@ -151,7 +154,6 @@ export default {
         return json({
           protocol_version: PROTOCOL_VERSION,
           ok: true,
-          repos: cfg.allowedRepos,
           limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
         });
       }
@@ -167,33 +169,21 @@ export default {
           throw fail('BAD_REQUEST', 400, 'scope must be repo:owner/repo or asset:owner/repo/tag/asset');
         }
         const segs = rest.split('/').filter(Boolean);
-        if (!isRepoAllowed(cfg, segs[0], segs[1])
-          || segs.length < (kind === 'asset' ? 4 : 2)) {
+        if (!(await store.has(segs[0], segs[1])) || segs.length < (kind === 'asset' ? 4 : 2)) {
           throw fail('REPO_NOT_ALLOWED', 403, 'Scope repo not in whitelist');
         }
         const issued = await issueToken(cfg.tokenSecret, scope, nowSec, 900);
         return json({ token: issued.token, expires_in: 900, scope });
       }
 
-      if (path === '/admin' && request.method === 'GET') {
-        await requireAdmin(request, cfg);
-        const stats = limiter.stats(nowSec);
-        const page = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CF-OUG Admin</title>
-<style>body{font:14px/1.6 system-ui;background:#0f172a;color:#e2e8f0;padding:24px}pre{background:#1e293b;padding:16px;border-radius:8px}</style>
-<h1>CF-OUG 状态（只读）</h1><pre>${JSON.stringify({
-          protocol_version: PROTOCOL_VERSION,
-          allowed_repos: cfg.allowedRepos,
-          limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
-          isolate_stats: stats,
-          note: '无数据库；限流与字节预算为当前 isolate 内的近似值，非全局精确计量。',
-        }, null, 2)}</pre>`;
-        return new Response(page, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+      if (path === '/admin' || path.startsWith('/admin/')) {
+        return await handleAdmin(request, env, cfg, store, path, url, nowSec, limiter);
       }
 
       const route = parseRoute(path);
       if (!route) throw fail('NOT_FOUND', 404, 'Not found');
       if (!['GET', 'HEAD', 'POST'].includes(request.method)) throw fail('BAD_REQUEST', 400, 'Method not allowed');
-      return await proxyDownload(request, env, cfg, route, ip, nowSec);
+      return await proxyDownload(request, env, cfg, store, route, ip, nowSec);
     } catch (e) {
       return handleError(e);
     }

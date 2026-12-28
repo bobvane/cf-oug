@@ -1,27 +1,26 @@
-# CF-OUG 开发计划（v2 极简版）
+# CF-OUG 开发计划（v2.1：KV 仓库管理）
 
 ## 目标
 
-一次性重建为个人低流量 GitHub 下载加速 Worker：简单部署、简单配置、简单维护、必要安全保护、最少代码与依赖。
+在极简版 CF-OUG 基础上增加 Web 管理面板的 GitHub 仓库白名单管理：用户部署后打开 `/admin`，填写完整 GitHub 仓库地址即可添加/删除白名单，无需再改 Cloudflare Variables。
 
 ## 约束
 
-- 不使用 D1 或任何数据库；配置全部来自 Worker Variables / Secrets。
-- 单 Worker、零运行时依赖，Dashboard 粘贴 `dist/worker.js` 即可部署。
-- 用户无需执行 SQL、初始化管理员记录或复杂构建命令。
+- 不恢复 D1、SQL、数据库迁移或事务预占；不引入第三方运行时依赖。
+- 单 Worker，构建产物 `dist/worker.js` 可直接粘贴 Dashboard。
+- 使用 Cloudflare KV 仅保存仓库白名单（单 key `allowed_repos`），不作计量或事务用途。
 - 不部署生产环境，不修改 Cloudflare 生产配置。
 
-## 实施范围（一次性完成）
+## 实施范围
 
-1. 清空旧项目内容，保留原本地目录与原 GitHub 仓库。
-2. 编写极简架构与代码：白名单、短期令牌、路径校验、重定向与 Range、近似限流与字节预算、健康检查、`/admin` 只读状态页、清晰错误响应。
-3. 编写自动化测试（真实 `workerd` + MockAgent 上游），覆盖核心路径与拒绝路径。
-4. 统一构建 `dist/worker.js`，运行完整测试并核对产物。
-5. 编写 README 与 Cloudflare 部署教程，确保 Fork → 创建 Worker → 部署 → 配置少量变量 → 使用即可完成。
-6. 提交并推送到原仓库 `bobvane/cf-oug` 的 `main` 分支。
+1. 新增 `src/repos.js`：KV 读写、URL 规范化与严格校验、5 秒短缓存 + 写后失效、失败默认拒绝。
+2. 新增 `src/admin.js`：`/admin` 页面（列表、添加表单、删除按钮）、原生 Basic Auth、同源检查、清晰错误提示。
+3. 修改 `src/index.js` 与 `src/config.js`：移除 `ALLOWED_REPOS`，所有下载入口与令牌签发统一读取 KV 白名单。
+4. 更新测试：覆盖空列表拒绝、添加/删除、未授权拒绝、非法地址、重复添加、KV 读写失败、所有下载类型一致性与缓存一致性。
+5. 更新 README、架构、计划与部署教程：创建 KV Namespace、绑定 `REPO_KV`、配置管理员密码、通过 Web 页面管理仓库。
+6. 构建、全量测试、提交并推送原仓库 `main`。
 
 ## 非关键选择
 
-- 动态授权保留 15 分钟 HMAC 令牌（公开客户端不内置永久密钥），不引入设备注册或复杂指纹。
-- 管理员认证用 HTTP Basic Auth + 可选 `ADMIN_PASSWORD_HASH`，无 Session/Cookie/CSRF；`/admin` 仅只读，避免状态变更型 CSRF 风险。
-- 限流与字节预算为 isolate 内近似值，并明确写入架构与 README。
+- 管理员认证保留浏览器原生 Basic Auth（弹窗输入，用户名任意，密码对应 `ADMIN_PASSWORD_HASH`），不引入页面内登录表单、Session、Cookie 或 CSRF Token；写操作仅做轻量同源检查。
+- KV 读取短缓存 5 秒，管理写操作立即同步当前 isolate 缓存；跨 isolate 最多 5 秒收敛，失败不放宽权限。
