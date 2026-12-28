@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.16（2026-12-28）。基于 v1.15 审查意见修订：将 B1 明确定义为「成功通过入口事务 T-ENTRY 的准入请求数」，与全部到达 Worker 的请求数（B0 / WAF / Dashboard）严格区分，消除原子回滚导致的计数语义不一致。
+> 版本 v1.17（2026-12-28）。基于 v1.16 审查意见修订：新增 T-ENTRY 写前只读/内存预筛以最小化失败写批次，明确「事务回滚 ≠ 平台写行零计量」的诚实边界，并把失败 batch 的平台计量验证列为架构冻结前的明确门禁。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 十六轮审查落实索引
+### 0.2 十七轮审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -47,6 +47,7 @@
 | v1.13 审查 1 P0 + 1 P1 | §5.5 配置下调守卫显式计入本事务 `+4` 且先于账本自增执行、§5.2/§5.4 `?lease_day` 在 T-ENTRY 固定并贯穿整请求 |
 | v1.14 审查 1 P1 | §5.5 配置下调守卫由历史 `MAX(rows_estimated)` 改为当前写入日 `d1_write_ledger[?write_day]` |
 | v1.15 审查 1 P1 | §2.2/§5.2/§5.6 B1 定义为「T-ENTRY 准入请求数」，全部到达请求归 B0 / WAF / Dashboard |
+| v1.16 审查 1 P1 | §5.2 T-ENTRY 写前只读/内存预筛、§5.5 失败 batch 的平台计量诚实边界、§10 平台计量实测门禁 |
 
 ---
 
@@ -397,6 +398,13 @@ JSON `{ "error": { "code": "...", "message": "...", "retry_after": 60 } }`：`AU
 >
 > **统一 B2 写法**：每个写事务生成唯一 `?claim_id`，在同一 `db.batch` 中先执行 `INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING` + `UPDATE d1_write_ledger SET rows_estimated = rows_estimated + ?W, last_claim_id = ?claim_id WHERE day=?write_day AND rows_estimated + ?W (+ 终态余量) <= d1_daily_write_budget`。其中 `?W` 已含这两条账本语句自身的写行（最坏 2+1=3）。**非终态事务加 `SETTLE_W_MAX × (活跃租约数 + 本次新建租约数)` 的终态余量（`SETTLE_W_MAX = 7`，取 T-FINAL 最坏 7 行，T-ZOMBIE 6 行 ≤ 7）；终态事务用当日完整预算**（证明见 §5.5）。
 
+**T-ENTRY 写前预筛（0 次 D1 写入，最小化失败写批次）**：
+在进入 T-ENTRY 写事务之前，先执行不产生任何 D1 写入的快速检查：
+1. WAF 速率规则与 Tier B isolate 内存 LRU（10s/60s 突发）→ 超阈直接 429；
+2. `settings` 的 isolate 短 TTL 缓存（10s）→ `circuit_open=1` 直接 503、`downloads_paused=1` 对下载直接 503；
+3. 只读缓存的预算估计（TTL ≤2s，仅用于提前拒绝、不作准入依据）→ 若 `requests >= worker_daily_request_cap` 或 `d1_write_ledger[?write_day].rows_estimated + W + 7×active_leases >= d1_daily_write_budget` 则直接 429/503。
+预筛只减少进入 T-ENTRY 的请求量，**不替代 T-ENTRY 的原子条件**（缓存可能过期）；仅当预筛通过后，才执行下面的写事务。
+
 **T-ENTRY（准入请求闸：入口总请求计数，每个非 `/healthz` 入站请求最先执行，早于所有上游预检/缓存查询/前置 416 或 304；仅完整提交才计入 B1 `requests`；W=6/14/10/7/12）**：
 ```
 claim_id = randomHex(16)
@@ -685,6 +693,11 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 
 **实测校准门禁（开发阶段、不部署生产）**：在真实 `workerd`/D1 上对每个事务分别测「UPSERT 插入新行」与「UPSERT 更新旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`；超出则上调 W 后方可发布。
 
+**失败 batch 的平台计量诚实边界（不可假设零计费）**：Cloudflare 官方文档确认 `db.batch()` 任一语句失败会回滚整个事务，但未明确说明**回滚前已执行的写入是否计入平台日写行额度**。因此 §5.5 的 I4 只证明**已提交写行**的内部上界，不宣称「事务回滚 = 平台写行零消耗」。为此采取三层防护：
+1. **写前预筛（§5.2）**：WAF/Tier B/缓存只读检查在发起任何 D1 写事务之前挡住绝大多数 `circuit_open=1`、B1 达上限、预算耗尽与超频请求，使失败写批次成为罕见边界而非常态；
+2. **50% 平台余量**：内部 `d1_daily_write_budget = 50,000` 仅为 D1 Free 100,000 写行/天的一半，剩余 50,000 行作为失败批次的平台计量缓冲；
+3. **平台计量实测门禁（§10）**：在真实 `workerd`/D1 上专门测量拒绝路径的失败 batch 与 Dashboard/Analytics 写行变化；若失败 batch 确实产生平台计量，则按实测系数调低内部预算或加强预筛，**不得把数据库回滚直接等同于平台零计量**。
+
 ### 5.6 Tier A / B / C、公开入口、7429 与撤销延迟
 
 | 级别 | 用途 | 存储 | 一致性 | 失败策略 |
@@ -867,7 +880,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 对每个事务验证 **R1 / R2 / R3** 并断言 §5.9 I1–I6：
 
 1. **B2 自然日写行校准与跨日验证**：真实 `workerd`/D1 对每个事务分别测「UPSERT 新行」与「UPSERT 旧行」，断言 `meta.rows_written <= 本事务对 d1_write_ledger[?write_day] 的 Δ`（含主键/二级索引与账本自身）；**跨日测试：28 日创建租约、29 日心跳与终态，断言 29 日写行全部计入 `d1_write_ledger[2026-12-29]`；终态余量测试：3 个活跃租约时非终态账本最多到 49,979，3 个 T-FINAL 各写 7 行后恰为 50,000 不越界；T-ACQUIRE 守卫断言包含新建租约的 `+1` 份余量**；**UTC 午夜边界测试：T-ENTRY 在 23:59:59 固定 `?lease_day`，T-ACQUIRE 在 00:00:01 执行仍使用同一 `?lease_day`，而 `?write_day` 为新日，断言 `budget_state[旧日]` 与 `d1_write_ledger[新日]` 各自正确更新且租约建立成功**；配置下调边界测试：`当前日=100, active=0, new_budget=102` 必须整批回滚（显式 `+4`）；且历史某日 `48,000`、当前日 `1,000`、下调至 `20,000` 必须允许通过（不使用历史 MAX）；管理员配置更新断言 `meta.rows_written <= 4` 且 `+4`；用户 HEAD W=14；管理端 Release 单事务 1 条；Tier C/清理不超 §5.5 上限；配置下调并发测试覆盖所有 ledger 日与有活跃租约的预占日。
-2. **T-ENTRY / B1 准入语义**：每日首请求创建预算行；上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2；**T-ENTRY 拒绝路径（B2 耗尽、`circuit_open=1`、B1 达上限、配额不足）断言 `tx_guard` 整批回滚、零 D1 写入、`requests` 不增加，并由 WAF/Dashboard 覆盖 attempts 计数**；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
+2. **T-ENTRY / B1 准入语义**：每日首请求创建预算行；上游 HEAD 失败 502、前置 416/304 的入站 GET 均已在 T-ENTRY 计入 `requests+1` 与 B2；**T-ENTRY 拒绝路径（B2 耗尽、`circuit_open=1`、B1 达上限、配额不足）断言 `tx_guard` 整批回滚、持久状态零写入、`requests` 不增加**；**失败 batch 平台计量专项测试：连续 N 次拒绝请求，记录失败 batch 的 `meta.rows_written`（若接口可返回）与 Dashboard/Analytics `Rows written` 前后差值，区分「数据库回滚」与「平台计量」，若存在计量则据实测调低内部预算或加强预筛**；写前预筛命中时断言 0 次 `db.batch()` 写调用；并由 WAF/Dashboard 覆盖 attempts 计数；用户 HEAD 计 B1 与四条配额，内部上游 HEAD 预检不重复计 B1。
 3. **T-ACQUIRE 路径**：IP 日/小时与令牌三条带本次 `claim_id`；分别覆盖「配额首次插入 / 已有记录 UPSERT / 过期记录重置」三条路径并断言 `meta.rows_written <= 14`；0 行/崩溃零部分写入；`d1_write_ledger[?write_day]` `+14`。
 4. **心跳幂等与字节路径**：`delta=0` 与 `topup>0` 时并发/重放心跳仅一笔提交（`lease_version` + 三字段 CAS）；**并发心跳下断言 `bytes_reserved + bytes_out + topup <= daily_byte_cap` 与 `d1_write_ledger[?write_day]` 每次 `+6` 且不超过预算**；完整字段断言（B2 侧 `rows_estimated`，B3 侧 `bytes_out`，租约侧 `accounted_bytes`/`reserved_bytes`/`total_accounted_bytes`/`lease_version`）；正常/断连/停流 T-FINAL 精确结算且 SQL 强制 `?final_delta <= ?reserved_remaining`；崩溃 T-ZOMBIE 以 SQL 强制 `MIN` 计提 `billed` 且**完整释放 `R`**，断言 I1（总占用不升反降）、I2（`bytes_reserved = SUM(active reserved_bytes)`）与配置下调守卫均成立（含 `R ≤ W` 时 `billed = R`、`bytes_reserved` 减 `R` 的边界）；T-FINAL 重读重试与幂等响应可区分。
 5. **熔断**：`circuit_open=1` → R2 停流；`downloads_paused=1` → 已预占继续。
