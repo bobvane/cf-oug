@@ -1,161 +1,199 @@
-// CF-OUG 入口：WAF/Tier B → T-ENTRY → 路径业务（ARCHITECTURE.md v1.25）
+// CF-OUG v2 — 极简个人 GitHub 下载加速 Worker（零数据库、零运行时依赖）
 
-import { W } from './types.js';
-import { getEnv, createIsolateCache } from './config.js';
-import { json, errorResponse, handleError, err } from './lib/http.js';
-import { utcDay, nowSec } from './lib/time.js';
-import { clientIp } from './lib/ip.js';
-import { validateOwnerRepo, validateSegment } from './lib/path.js';
-import { createSettingsStore } from './data/settings.js';
-import { createLogger } from './data/logs.js';
-import { tEntry } from './data/budget.js';
-import { issueClientToken, requireBearer, scopeForAsset, scopeForRepo } from './auth/client.js';
-import { healthz, status } from './protocol/status.js';
-import { handleUpdate } from './protocol/update.js';
-import { handleReleaseDownload } from './proxy/release.js';
-import { handleRaw } from './proxy/raw.js';
-import { handleCodeload } from './proxy/codeload.js';
-import { handleGit } from './proxy/git.js';
-import { handleAdmin } from './admin-ui/panel.js';
+import { getConfig, isRepoAllowed, PROTOCOL_VERSION } from './config.js';
+import { json, fail, handleError } from './response.js';
+import { issueToken, verifyToken, scopeMatches, requireAdmin } from './auth.js';
+import { createLimiter } from './limit.js';
+import {
+  validateSegment, decodeB64uRef, validateOwnerRepo, buildScope,
+  fetchUpstream, normalizeRange, verify206, countBytes, responseHeaders,
+} from './proxy.js';
 
-// Tier B：isolate 内存 LRU（覆盖全部非 /healthz 入站路径，§5.6）
-const tierB = createIsolateCache();
-function tierBCheck(ip, bucket, limits, now) {
-  for (const [windowSec, max] of limits) {
-    const key = `tb:${bucket}:${windowSec}:${ip}:${Math.floor(now / windowSec)}`;
-    const c = Number(tierB.get(key, now * 1000) || 0) + 1;
-    tierB.set(key, c, windowSec * 1000, now * 1000);
-    if (c > max) throw err('RATE_LIMITED', 'Tier B rate limit exceeded');
-  }
+const limiter = createLimiter();
+const GIT_POST_MAX = 1048576;
+
+function clientIp(request) {
+  const ip = request.headers.get('cf-connecting-ip') || '';
+  return /^[0-9a-fA-F.:]{3,45}$/.test(ip) ? ip : 'unknown';
 }
 
-function classify(path, method) {
-  if (path === '/admin/login') return { bucket: 'login', limits: [[60, 5], [3600, 20]] };
-  if (path.startsWith('/admin/')) return { bucket: 'admin', limits: [[60, 10], [3600, 60]] };
-  if (path === '/v1/status' || path === '/v1/update') return { bucket: 'public', limits: [[60, 60]] };
-  if (path === '/v1/auth/token') return { bucket: 'auth', limits: [[60, 20], [3600, 100]] };
-  return { bucket: 'default', limits: [[60, 60], [3600, 600], [86400, 1000]] };
+function requireToken(cfg, request, expectedScope, nowSec) {
+  const h = request.headers.get('authorization') || '';
+  const m = /^Bearer\s+(\S+)$/i.exec(h);
+  if (!m) throw fail('AUTH_REQUIRED', 401, 'Bearer token required');
+  return verifyToken(cfg.tokenSecret, m[1], nowSec).then(payload => {
+    if (!payload || !scopeMatches(payload.scope, expectedScope)) {
+      throw fail('AUTH_INVALID_SCOPE', 403, 'Invalid or expired token / scope mismatch');
+    }
+    return payload;
+  });
+}
+
+function parseRoute(path) {
+  let m;
+  if ((m = /^\/gh\/([^/]+)\/([^/]+)\/releases\/download\/([^/]+)\/([^/]+)$/.exec(path))) {
+    return { kind: 'release', owner: m[1], repo: m[2], b64Tag: m[3], assetRaw: m[4] };
+  }
+  if ((m = /^\/gh\/([^/]+)\/([^/]+)\/raw\/([^/]+)\/(.+)$/.exec(path))) {
+    return { kind: 'raw', owner: m[1], repo: m[2], b64Ref: m[3], path: m[4] };
+  }
+  if ((m = /^\/gh\/([^/]+)\/([^/]+)\/archive\/refs\/(heads|tags)\/([^/]+)\.(zip|tar\.gz)$/.exec(path))) {
+    return { kind: 'archive', owner: m[1], repo: m[2], refType: m[3], b64Ref: m[4], format: m[5] };
+  }
+  if ((m = /^\/gh\/([^/]+)\/([^/]+)\.git\/(info\/refs|git-upload-pack)$/.exec(path))) {
+    return { kind: 'git', owner: m[1], repo: m[2], endpoint: m[3] };
+  }
+  return null;
+}
+
+async function targetFor(route, owner, repo, cfg) {
+  if (route.kind === 'release') {
+    const tag = decodeB64uRef(route.b64Tag);
+    const asset = validateSegment(route.assetRaw);
+    return {
+      url: `https://github.com/${owner}/${repo}/releases/download/${tag}/${asset}`,
+      scope: buildScope(owner, repo, tag, decodeURIComponent(asset)),
+    };
+  }
+  if (route.kind === 'raw') {
+    const ref = decodeB64uRef(route.b64Ref);
+    const file = route.path.split('/').map(validateSegment).join('/');
+    return {
+      url: `https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${file}`,
+      scope: buildScope(owner, repo),
+    };
+  }
+  if (route.kind === 'archive') {
+    const ref = decodeB64uRef(route.b64Ref);
+    return {
+      url: `https://codeload.github.com/${owner}/${repo}/${route.format}/refs/${route.refType}/${ref}`,
+      scope: buildScope(owner, repo),
+    };
+  }
+  const service = new URL(route._requestUrl).searchParams.get('service');
+  if (service && service !== 'git-upload-pack') throw fail('PATH_FORBIDDEN', 403, 'Only git-upload-pack allowed');
+  if (route._request.method === 'POST' && route.endpoint !== 'git-upload-pack') {
+    throw fail('PATH_FORBIDDEN', 403, 'Git push forbidden');
+  }
+  return {
+    url: `https://github.com/${owner}/${repo}.git/${route.endpoint}${service ? `?service=${service}` : ''}`,
+    scope: buildScope(owner, repo),
+  };
+}
+
+async function proxyDownload(request, env, cfg, route, ip, nowSec) {
+  if (request.headers.get('upgrade')) throw fail('PATH_FORBIDDEN', 403, 'Upgrade forbidden');
+  const { owner, repo } = validateOwnerRepo(route.owner, route.repo);
+  if (!isRepoAllowed(cfg, owner, repo)) throw fail('REPO_NOT_ALLOWED', 403, 'Repository not in whitelist');
+  route._request = request;
+  route._requestUrl = request.url;
+  const { url, scope } = await targetFor(route, owner, repo, cfg);
+  await requireToken(cfg, request, scope, nowSec);
+  limiter.check(ip, cfg, nowSec);
+
+  let bodyForGit;
+  if (route.kind === 'git' && request.method === 'POST') {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > GIT_POST_MAX) throw fail('BAD_REQUEST', 400, 'Git POST body too large');
+    bodyForGit = buf;
+  }
+
+  // 已知长度：上游 HEAD 预检用于前置 416 与字节预算（Git 未知长度除外）
+  let fullLength = null;
+  if (route.kind !== 'git' || request.method === 'HEAD') {
+    const headReq = new Request(url, { method: 'HEAD' });
+    const { response: head } = await fetchUpstream(headReq, url, env);
+    const cl = Number(head.headers.get('content-length'));
+    if (head.status !== 200 || !Number.isSafeInteger(cl) || cl <= 0) {
+      throw fail('UPSTREAM_ERROR', 502, 'Upstream HEAD failed or missing Content-Length');
+    }
+    fullLength = cl;
+  }
+
+  const range = fullLength !== null ? normalizeRange(request.headers.get('range'), fullLength) : { kind: 'full' };
+  if (range.kind === 'unsatisfiable') {
+    return new Response(null, { status: 416, headers: { 'content-range': `bytes */${fullLength}` } });
+  }
+  const reserve = route.kind === 'git' ? 33554432
+    : (range.kind === 'single' ? range.length : fullLength);
+  limiter.reserveBytes(reserve, cfg, nowSec);
+
+  const upstreamReq = new Request(url, {
+    method: request.method,
+    headers: request.headers,
+    body: bodyForGit,
+  });
+  const { response: up } = await fetchUpstream(upstreamReq, url, env);
+  if (up.status === 206 && fullLength !== null && range.kind === 'single'
+      && !verify206(up.headers.get('content-range'), range, fullLength)) {
+    throw fail('UPSTREAM_ERROR', 502, '206 Content-Range mismatch');
+  }
+  const headers = responseHeaders(up);
+  headers.set('cache-control', 'no-store');
+  const streamed = countBytes(up.body, n => { /* 已按预占计费；此处仅消费流，不整包缓冲 */ });
+  return new Response(streamed, { status: up.status, headers });
 }
 
 export default {
-  async fetch(request, rawEnv, executionCtx) {
-    const ctx = {
-      waitUntil: p => executionCtx?.waitUntil?.(p),
-      rowsRead: 0, rowsWritten: 0, stats: {},
-    };
+  async fetch(request, env) {
     try {
-      const e = getEnv(rawEnv);
-      if (!e.DB) throw err('PROTECTION_UNAVAILABLE', 'D1 binding DB missing');
+      const cfg = getConfig(env);
+      const ip = clientIp(request);
+      const nowSec = Math.floor(Date.now() / 1000);
       const url = new URL(request.url);
       const path = url.pathname;
-      const now = nowSec();
-      const ip = clientIp(request);
 
-      // 0) /healthz：0 D1、豁免 T-ENTRY
-      if (path === '/healthz' && request.method === 'GET') return healthz();
-
-      // 1) Tier B 前置内存限流（0 D1）
-      const cls = classify(path, request.method);
-      tierBCheck(ip, cls.bucket, cls.limits, now);
-
-      // 2) 固定请求日归属：?lease_day 在 T-ENTRY 确定，贯穿整请求
-      const leaseDay = utcDay(now);
-      const writeDay = utcDay(now);
-      ctx.leaseDay = leaseDay;
-      ctx.writeDay = writeDay;
-      ctx.now = now;
-      ctx.ip = ip;
-      const env = {
-        ...rawEnv,
-        secrets: e,
-        settingsStore: createSettingsStore(e),
-        logger: null,
-        ctx,
-      };
-      env.logger = createLogger(env);
-      ctx.settingsStore = env.settingsStore;
-      ctx.logger = env.logger;
-
-      // 3) 管理入口：T-ENTRY(W=6) + 认证后业务
-      if (path.startsWith('/admin/')) {
-        await tEntry(env, ctx, { leaseDay, writeDay, pathW: W.ENTRY_PUBLIC, quotaMode: 'none', now });
-        const res = await handleAdmin(env, ctx, request, path);
-        env.logger.flush(writeDay, leaseDay, now, now - 60, 262144, ctx);
-        return res;
+      if (path === '/healthz' && request.method === 'GET') {
+        return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } });
       }
 
-      // 4) 公开状态：T-ENTRY(W=6)
       if (path === '/v1/status' && request.method === 'GET') {
-        await tEntry(env, ctx, { leaseDay, writeDay, pathW: W.ENTRY_PUBLIC, quotaMode: 'none', now });
-        return status(env, ctx);
-      }
-
-      // 5) 动态授权申请：T-ENTRY(W=10) + 配额限流
-      if (path === '/v1/auth/token' && request.method === 'POST') {
-        const s = await env.settingsStore.settings(ctx);
-        const ipDay = `${leaseDay}|${ip}`, ipHour = `${Math.floor(now / 3600)}|${ip}`;
-        await tEntry(env, ctx, {
-          leaseDay, writeDay, pathW: W.ENTRY_AUTH, quotaMode: 'auth',
-          ipDay, ipHour, now,
-          authIpHourCap: s.auth_ip_hour_cap, authIpDayCap: s.auth_ip_day_cap,
+        return json({
+          protocol_version: PROTOCOL_VERSION,
+          ok: true,
+          repos: cfg.allowedRepos,
+          limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
         });
+      }
+
+      if (path === '/v1/auth/token' && request.method === 'POST') {
+        if (!cfg.tokenSecret) throw fail('CONFIG_ERROR', 503, 'TOKEN_SECRET is not configured');
+        limiter.checkAuth(ip, nowSec);
         let body;
-        try { body = await request.json(); } catch { throw err('BAD_REQUEST', 'Invalid JSON'); }
-        const issued = await issueClientToken(env, body?.scope, now);
-        return json({ token: issued.token, expires_in: issued.payload.exp - now, scope: issued.payload.scope },
-          200, { 'cache-control': 'no-store' });
+        try { body = await request.json(); } catch { throw fail('BAD_REQUEST', 400, 'Invalid JSON'); }
+        const scope = String(body?.scope || '');
+        const [kind, rest] = scope.split(':');
+        if ((kind !== 'repo' && kind !== 'asset') || !rest) {
+          throw fail('BAD_REQUEST', 400, 'scope must be repo:owner/repo or asset:owner/repo/tag/asset');
+        }
+        const segs = rest.split('/').filter(Boolean);
+        if (!isRepoAllowed(cfg, segs[0], segs[1])
+          || segs.length < (kind === 'asset' ? 4 : 2)) {
+          throw fail('REPO_NOT_ALLOWED', 403, 'Scope repo not in whitelist');
+        }
+        const issued = await issueToken(cfg.tokenSecret, scope, nowSec, 900);
+        return json({ token: issued.token, expires_in: 900, scope });
       }
 
-      // 6) 更新检查：T-ENTRY(W=6) + Bearer update 令牌
-      if (path === '/v1/update' && request.method === 'GET') {
-        await tEntry(env, ctx, { leaseDay, writeDay, pathW: W.ENTRY_PUBLIC, quotaMode: 'none', now });
-        ctx.token = await requireBearer(env, request, 'update', now);
-        return handleUpdate(env, ctx, request);
+      if (path === '/admin' && request.method === 'GET') {
+        await requireAdmin(request, cfg);
+        const stats = limiter.stats(nowSec);
+        const page = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CF-OUG Admin</title>
+<style>body{font:14px/1.6 system-ui;background:#0f172a;color:#e2e8f0;padding:24px}pre{background:#1e293b;padding:16px;border-radius:8px}</style>
+<h1>CF-OUG 状态（只读）</h1><pre>${JSON.stringify({
+          protocol_version: PROTOCOL_VERSION,
+          allowed_repos: cfg.allowedRepos,
+          limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
+          isolate_stats: stats,
+          note: '无数据库；限流与字节预算为当前 isolate 内的近似值，非全局精确计量。',
+        }, null, 2)}</pre>`;
+        return new Response(page, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
       }
 
-      // 7) 代理路由
-      let route = null;
-      let m;
-      if ((m = /^\/v1\/download\/([^/]+)\/([^/]+)\/releases\/download\/([^/]+)\/([^/]+)$/.exec(path))) {
-        route = { kind: 'release', owner: m[1], repo: m[2], b64Tag: m[3], assetRaw: m[4] };
-      } else if ((m = /^\/gh\/([^/]+)\/([^/]+)\.git\/(info\/refs|git-upload-pack)$/.exec(path))) {
-        route = { kind: 'git', owner: m[1], repo: m[2] };
-      } else if ((m = /^\/gh\/([^/]+)\/([^/]+)\/archive\/refs\/(heads|tags)\/([^/]+)\.(zip|tar\.gz)$/.exec(path))) {
-        route = { kind: 'codeload', owner: m[1], repo: m[2], refType: m[3], b64Ref: m[4], format: m[5] };
-      } else if ((m = /^\/gh\/([^/]+)\/([^/]+)\/raw\/([^/]+)\/(.+)$/.exec(path))) {
-        route = { kind: 'raw', owner: m[1], repo: m[2], b64Ref: m[3], pathSegments: m[4].split('/') };
-      }
-      if (!route) throw err('NOT_FOUND', 'Not found');
-
-      const { owner, repo } = validateOwnerRepo(route.owner, route.repo);
-      const expectedScope = route.kind === 'release'
-        ? null // 在 release.js 中 decode tag/asset 后精确比较
-        : scopeForRepo(owner, repo);
-      ctx.token = await requireBearer(env, request, expectedScope, now);
-
-      let res;
-      switch (route.kind) {
-        case 'release':
-          res = await handleReleaseDownload(env, ctx, {
-            request, owner, repo, b64Tag: route.b64Tag, assetRaw: route.assetRaw,
-          });
-          break;
-        case 'git':
-          res = await handleGit(env, ctx, { request, owner, repo });
-          break;
-        case 'codeload':
-          res = await handleCodeload(env, ctx, {
-            request, owner, repo, refType: route.refType, b64Ref: route.b64Ref, format: route.format,
-          });
-          break;
-        case 'raw':
-          res = await handleRaw(env, ctx, {
-            request, owner, repo, b64Ref: route.b64Ref, pathSegments: route.pathSegments,
-          });
-          break;
-      }
-      if (ctx.waitUntil) ctx.waitUntil(env.logger.flush(writeDay, leaseDay, nowSec(), nowSec() - 60, 262144, ctx));
-      return res;
+      const route = parseRoute(path);
+      if (!route) throw fail('NOT_FOUND', 404, 'Not found');
+      if (!['GET', 'HEAD', 'POST'].includes(request.method)) throw fail('BAD_REQUEST', 400, 'Method not allowed');
+      return await proxyDownload(request, env, cfg, route, ip, nowSec);
     } catch (e) {
       return handleError(e);
     }
