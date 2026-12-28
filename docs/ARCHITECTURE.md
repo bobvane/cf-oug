@@ -1,6 +1,6 @@
 # CF-OUG 整体架构设计（ARCHITECTURE.md）
 
-> 版本 v1.17（2026-12-28）。基于 v1.16 审查意见修订：新增 T-ENTRY 写前只读/内存预筛以最小化失败写批次，明确「事务回滚 ≠ 平台写行零计量」的诚实边界，并把失败 batch 的平台计量验证列为架构冻结前的明确门禁。
+> 版本 v1.18（2026-12-28）。基于 v1.17 审查意见修订：T-ENTRY 收敛为纯入口事务（管理入口 W=6，不含任何管理员业务写入），所有管理写操作改为管理员认证后的独立事务并各自预扣 B2；写前预筛预算比较由 `>=` 改为 `>`。
 > 依据 `docs/PLAN.md` v1.1 与所有者对 8 项审查结论的批准编写；遵循 `cloudflare-workers-d1` 技能规则。
 > 本轮只交付架构设计，不含实现代码、不部署生产。
 > 设计优先级：**下载正确性 > 安全边界 > 资源保护 > 缓存优化**。
@@ -27,7 +27,7 @@
 2. **D1 原子计数瓶颈**：Tier A（实时原子安全计数与字节预占/结算）/ Tier B（isolate 内短窗口快速拒绝）/ Tier C（延迟聚合统计）。每个预算转换是**单个** `db.batch()` SQLite 事务，末尾 `tx_guard` 断言哨兵把任一业务语句 0 行转为 CHECK 约束错误使整批回滚。
 3. **缓存完整 200 再切片 206**：**不在 Worker 内读取整包到 `arrayBuffer()` 再手工切片**。Cloudflare Cache API 的 `cache.match()` 对带 `Range` 的请求会从缓存的完整 200 响应（需带 `Content-Length`）原生返回 206/416；`If-Range` 由应用层校验后决定是否向 `cache.match()` 传 `Range`。
 
-### 0.2 十七轮审查落实索引
+### 0.2 十八轮审查落实索引
 
 | 版本 | 落实章节 |
 |---|---|
@@ -48,6 +48,7 @@
 | v1.14 审查 1 P1 | §5.5 配置下调守卫由历史 `MAX(rows_estimated)` 改为当前写入日 `d1_write_ledger[?write_day]` |
 | v1.15 审查 1 P1 | §2.2/§5.2/§5.6 B1 定义为「T-ENTRY 准入请求数」，全部到达请求归 B0 / WAF / Dashboard |
 | v1.16 审查 1 P1 | §5.2 T-ENTRY 写前只读/内存预筛、§5.5 失败 batch 的平台计量诚实边界、§10 平台计量实测门禁 |
+| v1.17 审查 1 P0 + 1 P2 | §5.2/§5.5 T-ENTRY 收敛为纯入口事务（管理入口 W=6）、管理写操作独立事务 W 契约、§5.2 预筛 `>` 对齐原子准入 |
 
 ---
 
@@ -402,10 +403,10 @@ JSON `{ "error": { "code": "...", "message": "...", "retry_after": 60 } }`：`AU
 在进入 T-ENTRY 写事务之前，先执行不产生任何 D1 写入的快速检查：
 1. WAF 速率规则与 Tier B isolate 内存 LRU（10s/60s 突发）→ 超阈直接 429；
 2. `settings` 的 isolate 短 TTL 缓存（10s）→ `circuit_open=1` 直接 503、`downloads_paused=1` 对下载直接 503；
-3. 只读缓存的预算估计（TTL ≤2s，仅用于提前拒绝、不作准入依据）→ 若 `requests >= worker_daily_request_cap` 或 `d1_write_ledger[?write_day].rows_estimated + W + 7×active_leases >= d1_daily_write_budget` 则直接 429/503。
+3. 只读缓存的预算估计（TTL ≤2s，仅用于提前拒绝、不作准入依据）→ 若 `requests >= worker_daily_request_cap` 或 `d1_write_ledger[?write_day].rows_estimated + W + 7×active_leases > d1_daily_write_budget` 则直接 429/503（用 `>` 与原子准入 `<=` 对齐，恰好等于上限时不提前拒绝）。
 预筛只减少进入 T-ENTRY 的请求量，**不替代 T-ENTRY 的原子条件**（缓存可能过期）；仅当预筛通过后，才执行下面的写事务。
 
-**T-ENTRY（准入请求闸：入口总请求计数，每个非 `/healthz` 入站请求最先执行，早于所有上游预检/缓存查询/前置 416 或 304；仅完整提交才计入 B1 `requests`；W=6/14/10/7/12）**：
+**T-ENTRY（准入请求闸：入口总请求计数，每个非 `/healthz` 入站请求最先执行，早于所有上游预检、管理员认证、业务授权、缓存查询、前置 416 或 304；仅完整提交才计入 B1 `requests`；W=6/14/10/6）**：
 ```
 claim_id = randomHex(16)
 -- 1) B2 实际写入日账本（含账本表自身 3 行 + budget_state 初始化 2 行 + UPDATE 1 行 + 路径配额）
@@ -432,7 +433,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
   AND <路径配额写入断言：对应配额行 last_claim_id=?claim_id>
 )
 ```
-`?W`：公开读与 GET 下载入口 **6**、用户 HEAD **14**（6 + 2×4）、授权 **10**、登录 **7**、管理写 **12**。T-ENTRY 失败（429/503）立即拒绝，不发起任何上游请求。
+`?W`：公开读、GET 下载入口与**所有 `/admin/*` 入口** **6**、用户 HEAD **14**（6 + 2×4）、授权申请 **10**（6 + 2×2）。**T-ENTRY 绝不包含 `admin` 登录计数、Session 校验、仓库/Release/配置等业务写入**；这些操作全部在 T-ENTRY 提交且管理员认证/CSRF/业务校验通过之后，由 §5.2「管理员独立事务」各自执行并预扣 B2。T-ENTRY 失败（429/503）立即拒绝，不发起任何上游请求。
 **命名澄清**：全文「head_ip_quota」**不是独立表**，而是 `ip_quota` 中 `<hour>|head|<ip>` 的 key 类型；Schema 仅一张 `ip_quota` 表。用户 HEAD 四条 UPSERT 均带 `expires_at <= ?now THEN 1 ELSE count + 1` 与 `last_claim_id = ?claim_id`。
 
 **T-ACQUIRE（仅 GET 下载 / Git 会话预占；W=14，无终态预付；B1 已在 T-ENTRY 计入）**：
@@ -579,6 +580,21 @@ WHERE day = ?lease_day
 ```
 批次上限与 W_plan 推导见 §5.5；不退款（只高估不低估）。
 
+**管理员独立事务（全部在 T-ENTRY 提交、管理员 Session/CSRF/业务校验通过之后执行，每个事务各自预扣 B2）**：
+统一模式：生成唯一 `?claim_id` → `INSERT INTO d1_write_ledger (day) VALUES (?write_day) ON CONFLICT(day) DO NOTHING` + `UPDATE d1_write_ledger SET rows_estimated = rows_estimated + ?W, last_claim_id = ?claim_id WHERE day=?write_day AND rows_estimated + ?W + 7 * (SELECT COUNT(*) FROM download_leases WHERE state='active') <= (SELECT d1_daily_write_budget FROM settings WHERE id=1)` → 业务语句（以 `?claim_id` 守卫或同事务）→ `tx_guard` 断言账本与业务行均带 `?claim_id`。
+
+| 事务 | 业务写入（最坏） | W（含账本 3） |
+|---|---|---|
+| `T-ADMIN-LOGIN`（登录失败计数/锁定/成功清零） | `admin` UPDATE 1 | **4** |
+| `T-ADMIN-PASSWORD`（改密、`password_epoch+1`） | `admin` UPDATE 1 | **4** |
+| `T-ADMIN-SETTINGS`（配置更新，含 §5.5 下调守卫） | `settings` UPDATE 1 | **4** |
+| `T-ADMIN-REPO`（仓库新增/切换/删除，单事务 1 条） | `repos` INSERT/DELETE 2 或 UPDATE 1 | **5** |
+| `T-ADMIN-RELEASE`（清单保存，单事务 1 条） | `release_manifest` INSERT/DELETE 2 或 UPDATE 1 | **5** |
+| `T-ADMIN-MAINTENANCE`（暂停/恢复下载） | `settings` UPDATE 1 | **4** |
+| 清理任务（手动/机会式） | 见 T-B2-RESERVE，≤403 | **≤403** |
+
+**事务边界保证**：未通过管理员认证的请求在完成 T-ENTRY（W=6）后即被 401/403 拒绝，**不会进入任何管理员独立事务或触发任何业务表写入**；`POST /admin/releases/import` 只调用 `api.github.com` 返回候选，不写 D1。
+
 ### 5.3 缓存命中、HEAD 预检、416 与 304 统一口径
 
 - 必然越界 Range → **T-ACQUIRE 前直接 416**（不计下载，缓存与上游一致）；
@@ -636,11 +652,11 @@ UPSERT 最坏路径 = INSERT 新行（≥ UPDATE 旧行）。`lease_version`、`
 
 | 事务 | 逐项写行（按实际写入日） | 最坏实际 | `d1_write_ledger[?write_day]` 预扣 |
 |---|---|---|---|
-| T-ENTRY 公开读 / GET 下载入口 | 账本 2+1 + budget_state INSERT 2 + UPDATE 1 | 6 | **+6** |
+| T-ENTRY 公开读 / GET 下载入口 / 所有 `/admin/*` 入口 | 账本 2+1 + budget_state INSERT 2 + UPDATE 1 | 6 | **+6** |
 | T-ENTRY 用户 HEAD | 6 + ip_quota(head key) 2 + ip_day 2 + ip_hour 2 + token 2 | 14 | **+14** |
 | T-ENTRY 授权申请 | 6 + ip_day 2 + ip_hour 2 | 10 | **+10** |
-| T-ENTRY 登录 | 6 + admin UPDATE 1 | 7 | **+7** |
-| T-ENTRY 管理写 | 6 + ≤3 业务行 INSERT（每行 ≤2） | 12 | **+12** |
+| `T-ADMIN-LOGIN` / `T-ADMIN-PASSWORD` / `T-ADMIN-SETTINGS` / `T-ADMIN-MAINTENANCE`（认证后独立事务） | 账本 3 + `admin` 或 `settings` UPDATE 1 | 4 | **+4** |
+| `T-ADMIN-REPO` / `T-ADMIN-RELEASE`（认证后独立事务，单事务 1 条） | 账本 3 + `repos` 或 `release_manifest` INSERT/DELETE 2 或 UPDATE 1 | 5 | **+5** |
 | T-ACQUIRE（仅下载预占） | 账本 3 + budget_state[lease_day] UPDATE 1 + lease INSERT 4 + 三条配额 6 | 14 | **+14** |
 | T-HEARTBEAT（含 T-TOPUP） | 账本 3 + budget_state[lease_day] UPDATE 1 + lease UPDATE(`heartbeat_at`) 2 | 6 | **+6** |
 | T-UPGRADE | 账本 3 + budget_state[lease_day] UPDATE 1 + lease UPDATE(`heartbeat_at`) 2 | 6 | **+6** |
@@ -656,7 +672,7 @@ UPSERT 最坏路径 = INSERT 新行（≥ UPDATE 旧行）。`lease_version`、`
 
 **T-ENTRY 保守预扣的吞吐口径（有意接受）**：公开读/GET 入口统一按 `W=6` 预扣（含当日 `d1_write_ledger` 与 `budget_state` 首次创建的最坏余量），不退款；默认 `d1_daily_write_budget = 50,000` 下纯公开读有效上限约 `50,000 / 6 ≈ 8,333` 次/天，**B1 20,000 是上限而非承诺吞吐**；管理员可调高内部预算或升级 Paid，但须留足余量、不得逼近平台 100,000 写行/天硬上限。
 
-**管理端 Release 写入批次边界**：`POST /admin/releases/import` 只返回候选不写库；`POST /admin/releases` 单事务最多写 1 条 `release_manifest`，受 T-ENTRY 管理写 `W=12` 覆盖；多条保存须拆成独立请求。
+**管理端 Release 写入批次边界**：`POST /admin/releases/import` 只返回候选不写库；`POST /admin/releases` 在认证后由 `T-ADMIN-RELEASE` 独立事务单事务最多写 1 条 `release_manifest`，预扣 `W=5`；多条保存须拆成独立请求，各事务独立预扣 B2。
 
 **T-B2-RESERVE 批次边界**：Tier C 单批 ≤1 仓库聚合 + 2 条日志；清理单批合计 ≤100 删除行；W_plan 由上表直接推导。
 
@@ -860,7 +876,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 3. 改密更新 D1 并 `password_epoch + 1`，旧 Session 失效；回滚不改变 D1 密码；
 4. Secrets：`TOKEN_SECRET`、`SESSION_SECRET`、`IP_HASH_SECRET`，管理端导入可选 `GITHUB_TOKEN`；
 5. PBKDF2 参数：HMAC-SHA256，盐 16 字节，派生 32 字节，迭代默认 100,000（真实 `workerd` 按 Free 10 ms CPU 实测调参），格式 `pbkdf2$<iter>$<salt_b64>$<hash_b64>`，恒定时间比较；
-6. `__Host-` Cookie（HttpOnly/Secure/SameSite=Strict）+ HMAC 载荷 `epoch`/`exp`/`csrf`；CSRF double-submit + Origin/Sec-Fetch-Site；登录失败计数与锁定写 `admin`（计入 B2）。
+6. `__Host-` Cookie（HttpOnly/Secure/SameSite=Strict）+ HMAC 载荷 `epoch`/`exp`/`csrf`；CSRF double-submit + Origin/Sec-Fetch-Site；登录失败计数与锁定由认证后的 `T-ADMIN-LOGIN` 独立事务写 `admin`（W=4，各自预扣 B2）。
 
 ---
 
@@ -887,7 +903,7 @@ INSERT INTO tx_guard (v) SELECT 1 WHERE NOT (
 6. **T-TOPUP / T-UPGRADE / Git**：512 MiB 仅未知长度；公式不含 `+delta`；T-UPGRADE 在 0 响应体字节前完成；Git POST 流式 1 MiB。**T-UPGRADE 并发测试**：心跳先提交→扩容后提交；扩容先提交→旧心跳提交失败；两个扩容并发；扩容与 T-FINAL 并发。
 7. **Range / 304 / 416**：全 Range 形式；前置 416/304 不计下载；后置由 T-FINAL(`final_delta=0`) 释放；206 区间与校验器一致性。
 8. **缓存与异常矩阵**：真实 `workerd` 原生切片、`If-Range` 剥离 `Range`、异常矩阵、30–40 MB 无整包缓冲。
-9. **元数据与管理**：`release_manifest` 必填 sha256；PBKDF2 CPU 实测；唯一权威、Session 失效、CSRF、AI Agent 指南复制。
+9. **元数据与管理**：`release_manifest` 必填 sha256；PBKDF2 CPU 实测；唯一权威、Session 失效、CSRF、AI Agent 指南复制；**未认证 `/admin/*` 请求断言仅执行 T-ENTRY(W=6)、零业务表写入；认证后的 `T-ADMIN-LOGIN`/`PASSWORD`/`SETTINGS`/`REPO`/`RELEASE`/`MAINTENANCE` 各自断言 `meta.rows_written <= W`(4/4/4/5/5/4) 并独立预扣 B2**；写前预筛边界测试：`49,979 + 7 + 7×2 = 50,000` 时预筛不得提前拒绝。
 10. **路径与代理**：合法资源通过；编码绕过拒绝；Git POST 边界；HEAD 不计 B3。
 
 ## 11. 明确不做的扩张
