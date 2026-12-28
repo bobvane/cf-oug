@@ -9,7 +9,7 @@ CF-OUG = Cloudflare Open Update Gateway（Cloudflare 开源软件更新加速网
 
 - 运行平台：Cloudflare Workers；数据存储：Cloudflare D1（最终选型由架构设计确认）
 - 生产域名：`gh.bobvane.top`
-- 仓库建议名：`cf-oug`（本地目录 `/vol1/hermes/workspace/CF-OUG`）
+- 仓库建议名：`cf-oug`（目标仓库 `https://github.com/bobvane/cf-oug`）
 - 部署方式：Cloudflare Dashboard 在线编辑器粘贴完整构建产物，不依赖 Git 自动部署
 - 开发模式：**一次性完整实现**——先做整体架构设计，然后实现全部功能，最后统一类型检查、Lint、单元测试、集成测试、生产构建与修复；开发期间允许必要的局部检查，但不拆成多阶段交付、不每模块停下等批准。
 
@@ -63,13 +63,13 @@ CF-OUG = Cloudflare Open Update Gateway（Cloudflare 开源软件更新加速网
 
 ## 当前阶段与门禁
 
-- [x] 立项：目录骨架、`docs/PREMISE.md`、Hermes 项目绑定
+- [x] 立项：目录骨架、`docs/PREMISE.md`
 - [x] **只读可行性审查**：结论见上（8 项收窄全部获所有者接受）
 - [x] **整体架构设计 v1.25（架构冻结候选）**：`docs/ARCHITECTURE.md`，落实 v1.0–v1.23 二十四审查共 140 项意见（B4 明确为每日容量规划目标与单事务校准指标、非每日硬熔断；`cache.put` 正常解析 undefined 与抛错区分；If-Range 日期语义；`T-ADMIN-LOGIN` 单独标注；写前只读权威检查、7429/超时写事务禁止同 claim 重试、登录 `password_epoch` CAS、B4 读行校准、base64url 解码后同标准校验、理论吞吐量/WAF 参数/If-Range 强校验/字面百分号规则、Tier B 前置覆盖全部非 /healthz 入口、WAF 计数口径修正、__Host- Cookie 完整属性、跨日次日首笔终态初始条件证明与专项测试、T-ENTRY 路径配额条件分支与逐路径 W 对账、B0 不可保证剩余风险、统一 WAF→Tier B→T-ENTRY 顺序、熔断期 T-FINAL 不执行由 T-ZOMBIE 延迟释放、登录锁定仍计 T-ENTRY W=6、`/admin/login` 唯一未认证事务例外与 CSRF/Origin 阶段、预筛仅用单调数据、登录 IP 限流、平台计量双环境门禁含配置下调失败路径、Free 计划预算上调硬上限、T-ENTRY 收敛为纯入口事务与管理写独立事务 W 契约、写前预筛 `>` 对齐原子准入、失败 batch 平台计量诚实边界、B1 准入请求数定义、全部到达请求归 B0/WAF/Dashboard、配置下调守卫仅校验当前写入日账本、显式计入本事务 +4 且先于账本自增、`?lease_day` 在 T-ENTRY 固定贯穿整请求、`SETTLE_W_MAX = 7` 终态余量与 T-ACQUIRE 新建租约 +1、§2.3 用户 HEAD W=14、B2 按实际写入日独立账本与 B3 预占日分离、T-ZOMBIE 完整释放 R 并计提 billed、I1/I2/全局字节预算与配置守卫重新核对、head_ip_quota 命名澄清、T-UPGRADE 并发测试、T-HEARTBEAT 字节预算与 B2 +6 SQL 预扣、完整字段断言与 CAS、管理端 Release 单事务 1 条、D1 官方含索引写行口径的 B2 账本与保守吞吐口径、僵尸尾量运行时+SQL 联合证明、跨日活跃租约配置下调完整事务、三重组旧状态心跳 CAS、T-FINAL SQL 单租约字节约束、B1 与内部 HEAD 预检口径、T-TOPUP 公式、T-B2-RESERVE 批次上限、逐 chunk 双闸门、每日首请求行初始化、过期配额重置、Range 全形式与 T-UPGRADE 完整断言、304/416 统一口径、Git 独立流程、更新元数据供应链、四类预算分离、路径与路由无歧义、缓存条件请求、管理员初始化）
-- [ ] 所有者检查架构 v1.25 后批准进入一次性开发
-- [ ] 一次性完整实现 + 统一测试 + 生产构建 + Dashboard 产物
-- [ ] 本地验收与文档一致性核查
-- [ ] 经所有者批准后创建 GitHub 仓库并推送（生产部署由所有者自行操作）
+- [x] 所有者检查架构 v1.25 后批准进入一次性开发
+- [x] 一次性完整实现 + 统一测试 + 生产构建 + Dashboard 产物
+- [x] 本地验收与文档一致性核查
+- [x] 经所有者批准后创建 GitHub 仓库并推送（生产部署由所有者自行操作；§5.5/§10 独立非生产 Cloudflare 平台计量门禁尚未完成）
 
 ## 验收标准
 

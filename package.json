@@ -1,0 +1,16 @@
+{
+  "name": "cf-oug",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Open Update Gateway — zero-runtime-dependency single-file Worker",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test tests/*.test.js",
+    "hash-password": "node scripts/hash-password.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "miniflare": "^4.20260730.0"
+  }
+}
