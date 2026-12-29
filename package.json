@@ -1,6 +1,6 @@
 {
   "name": "cf-oug",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "CF-OUG — 极简个人 GitHub 下载加速 Worker（零数据库、零运行时依赖）",

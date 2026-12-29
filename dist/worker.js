@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "0.1.2";
+var APP_VERSION = "0.1.3";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -449,7 +449,7 @@ button.del{background:#F7E4DF;border-color:#D9A89E;color:#8F3528}button.del:hove
 form{margin:8px auto;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 form.inline{display:inline-flex;margin:0}
 ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
-.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
+.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}.hint{font-size:13px;margin:10px auto 0}
 pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
 section.left,pre.left,ul.left-list,ul.left-list li{text-align:left}
 ul.left-list li{display:block;margin:10px 0}
@@ -463,7 +463,8 @@ ${notice}
 <form method="post" action="/admin/repos">
   <input name="repo" size="52" placeholder="https://github.com/owner/repo" required>
   <button type="submit">\u6DFB\u52A0</button>
-</form></section>
+</form>
+<p class="m hint">\u6B64\u5904\u53EA\u586B\u4ED3\u5E93\u5730\u5740\uFF0C\u4F8B\u5982 <code>https://github.com/bobvane/hongguo-tv</code>\uFF1B\u4E0D\u8981\u586B\u5177\u4F53\u7248\u672C\u6216 APK \u6587\u4EF6\u540D\u3002\u586B\u4E00\u6B21\u540E\u8BE5\u4ED3\u5E93\u5168\u90E8 Release / Raw / Codeload / \u53EA\u8BFB Git \u5747\u5141\u8BB8\u52A0\u901F\uFF0C\u540E\u7EED\u65B0\u7248\u672C\u65E0\u9700\u518D\u4FEE\u6539\u3002</p></section>
 <section><h2>\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93\uFF08${(repos || []).length}\uFF09</h2><ul>${list}</ul></section>
 <section class="left"><h2>\u52A0\u901F\u5730\u5740\u4F7F\u7528\u63D0\u793A</h2>
 <p>\u5F53\u524D\u670D\u52A1\u5730\u5740\uFF1A<code>${base}</code>\u3002\u4E0B\u8F7D\u524D\u5148\u8BF7\u6C42 <code>POST ${base}/v1/auth/token</code>\uFF0CBody \u586B <code>{"scope":"repo:owner/repo"}</code> \u6216 <code>{"scope":"asset:owner/repo/tag/asset"}</code>\uFF0C\u518D\u5728\u8BF7\u6C42\u5934\u5E26 <code>Authorization: Bearer &lt;\u4EE4\u724C&gt;</code>\u3002<code>{b64u(tag)}</code> \u4E3A tag \u7684 UTF-8 base64url\uFF08\u65E0\u586B\u5145\uFF0C\u5982 <code>v1.0.0 \u2192 djEuMC4w</code>\uFF09\u3002</p>

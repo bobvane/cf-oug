@@ -60,7 +60,7 @@ button.del{background:#F7E4DF;border-color:#D9A89E;color:#8F3528}button.del:hove
 form{margin:8px auto;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 form.inline{display:inline-flex;margin:0}
 ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
-.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
+.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}.hint{font-size:13px;margin:10px auto 0}
 pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
 section.left,pre.left,ul.left-list,ul.left-list li{text-align:left}
 ul.left-list li{display:block;margin:10px 0}
@@ -74,7 +74,8 @@ ${notice}
 <form method="post" action="/admin/repos">
   <input name="repo" size="52" placeholder="https://github.com/owner/repo" required>
   <button type="submit">添加</button>
-</form></section>
+</form>
+<p class="m hint">此处只填仓库地址，例如 <code>https://github.com/bobvane/hongguo-tv</code>；不要填具体版本或 APK 文件名。填一次后该仓库全部 Release / Raw / Codeload / 只读 Git 均允许加速，后续新版本无需再修改。</p></section>
 <section><h2>允许加速的仓库（${(repos || []).length}）</h2><ul>${list}</ul></section>
 <section class="left"><h2>加速地址使用提示</h2>
 <p>当前服务地址：<code>${base}</code>。下载前先请求 <code>POST ${base}/v1/auth/token</code>，Body 填 <code>{"scope":"repo:owner/repo"}</code> 或 <code>{"scope":"asset:owner/repo/tag/asset"}</code>，再在请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>。<code>{b64u(tag)}</code> 为 tag 的 UTF-8 base64url（无填充，如 <code>v1.0.0 → djEuMC4w</code>）。</p>
