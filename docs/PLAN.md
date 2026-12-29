@@ -1,27 +1,29 @@
-# CF-OUG 开发计划（v2.1：KV 仓库管理）
+# CF-OUG 项目范围与规划
 
-## 目标
+## 当前范围
 
-在极简版 CF-OUG 基础上增加 Web 管理面板的 GitHub 仓库白名单管理：用户部署后打开 `/admin`，填写完整 GitHub 仓库地址即可添加/删除白名单，无需再改 Cloudflare Variables。
+一个单文件 Cloudflare Worker + 一个 Cloudflare KV Namespace 组成的个人 GitHub 下载加速网关，面向低流量自用场景。
 
-## 约束
+- **持久化**：仅仓库白名单（`REPO_KV` → `allowed_repos` → 规范化 `owner/repo` JSON 数组）。
+- **管理**：`/admin` Web 页面（浏览器原生 Basic Auth、`ADMIN_USERNAME` + `ADMIN_PASSWORD_HASH`），可增删仓库、查看当前限制配置、复制 AI Agent 接入提示词、查看版本与升级红点。
+- **下载**：Release 附件、Raw、Codeload 压缩包、只读 Git；统一 KV 白名单校验、15 分钟短期令牌、Range 206/416、流式转发。
+- **保护**：单 IP 频率与每日字节近似限流、精确上游主机白名单、路径穿越防护、同源写检查、失败默认拒绝。
+- **交付**：`dist/worker.js` 单文件，零运行时依赖，可直接粘贴 Cloudflare Dashboard 部署。
 
-- 不恢复 D1、SQL、数据库迁移或事务预占；不引入第三方运行时依赖。
-- 单 Worker，构建产物 `dist/worker.js` 可直接粘贴 Dashboard。
-- 使用 Cloudflare KV 仅保存仓库白名单（单 key `allowed_repos`），不作计量或事务用途。
-- 不部署生产环境，不修改 Cloudflare 生产配置。
+## 非目标
 
-## 实施范围
+- 不为未来大规模流量提前设计企业级架构；流量超出 Cloudflare Free 额度时直接迁移到 VPS。
+- 不做精确跨 isolate 的全局配额计量；内部限流仅作为保守近似保护，仍以 Cloudflare Dashboard 用量监控为准。
+- 不引入页面内登录表单、会话表、多层权限体系或复杂配置迁移。
+- 不提供任意 GitHub URL 代理，只放行管理员明确加入白名单的仓库。
 
-1. 新增 `src/repos.js`：KV 读写、URL 规范化与严格校验、5 秒短缓存 + 写后失效、失败默认拒绝。
-2. 新增 `src/admin.js`：`/admin` 页面（列表、添加表单、删除按钮）、原生 Basic Auth、同源检查、清晰错误提示。
-3. 修改 `src/index.js` 与 `src/config.js`：移除 `ALLOWED_REPOS`，所有下载入口与令牌签发统一读取 KV 白名单。
-4. 更新测试：覆盖空列表拒绝、添加/删除、未授权拒绝、非法地址、重复添加、KV 读写失败、所有下载类型一致性与缓存一致性。
-5. 更新 README、架构、计划与部署教程：创建 KV Namespace、绑定 `REPO_KV`、配置管理员密码、通过 Web 页面管理仓库。
-6. 构建、全量测试、提交并推送原仓库 `main`。
+## 版本规划
 
-## 非关键选择
+- 从 `v0.1.0` 起，**逢 9 进 1 位**（`0.1.0 → … → 0.1.9 → 0.2.0 → … → 0.9.9 → 1.0.0`）。
+- 每次发布同步更新 `src/config.js` 的 `APP_VERSION`、`package.json`、`dist/worker.js`，并在 `bobvane/cf-oug` 创建对应 Release tag 与 Release 说明。
+- 管理页通过 `VERSION_REPO`（默认 `bobvane/cf-oug`）的 `releases/latest` 检查升级并显示红点。
 
-- 管理员认证保留浏览器原生 Basic Auth（弹窗输入 `ADMIN_USERNAME` 指定的用户名，默认 `admin`，密码对应 `ADMIN_PASSWORD_HASH`），不引入页面内登录表单、Session、Cookie 或 CSRF Token；写操作仅做轻量同源检查。
-- 管理页面采用奶白鸡蛋壳配色（`#F4EFE6` 背景、深色文字），便于阅读。
-- KV 读取短缓存 5 秒，管理写操作立即同步当前 isolate 缓存；跨 isolate 最多 5 秒收敛，失败不放宽权限。
+## 质量基线
+
+- 自动化测试使用真实 `workerd` + Miniflare KV + MockAgent 上游，覆盖白名单默认拒绝、增删仓库、未授权拒绝、非法地址、重复添加、KV 读写失败、令牌范围、Range/重定向/路径安全、版本检查与页面结构（共 11 项）。
+- 每次发版执行 `npm run build` 与 `npm test`，并核对 `dist/worker.js` 与源码一致。
