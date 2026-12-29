@@ -29,20 +29,23 @@ async function readRepoInput(request) {
 function page({ repos, error, message, cfg, stats }) {
   const list = (repos || []).map(r => `<li><code>https://github.com/${esc(r)}</code>
     <form method="post" action="/admin/repos/delete" style="display:inline">
-      <input type="hidden" name="repo" value="${esc(r)}"><button type="submit">删除</button>
+      <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">删除</button>
     </form></li>`).join('') || '<li class="m">暂无允许加速的仓库</li>';
   const notice = error ? `<p class="err">错误：${esc(error)}</p>`
     : message ? `<p class="ok">${esc(message)}</p>` : '';
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF-OUG 管理面板</title><style>
-body{font:14px/1.6 system-ui;background:#0f172a;color:#e2e8f0;padding:24px;max-width:820px}
-h1{font-size:20px}section{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:16px;margin-bottom:16px}
-input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0}
-button{cursor:pointer;background:#2563eb;border-color:#2563eb}button:hover{background:#1d4ed8}
-li{margin:8px 0}.m{color:#94a3b8}.err{color:#fca5a5}.ok{color:#86efac}pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:6px}
+body{font:14px/1.6 system-ui;background:#F4EFE6;color:#2E2A24;padding:24px;max-width:820px}
+h1{font-size:20px;color:#3B3126}section{background:#FFFDF8;border:1px solid #DED5C3;border-radius:8px;padding:16px;margin-bottom:16px}
+input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #C9BEA8;background:#FFFDF8;color:#2E2A24}
+button{cursor:pointer;background:#9C5A36;border-color:#9C5A36;color:#FFFDF8}button:hover{background:#7E4526}
+button.del{background:#F7E4DF;border-color:#D9A89E;color:#8F3528}button.del:hover{background:#EED2CA}
+li{margin:8px 0}.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
+pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px}
+code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
 </style><body>
 <h1>CF-OUG 管理面板 <span class="m">v${esc(PROTOCOL_VERSION)}</span></h1>
-<p class="m">登录方式：浏览器原生 Basic Auth（用户名任意，密码为管理员密码）。无需数据库或 SQL。</p>
+<p class="m">登录方式：浏览器原生 Basic Auth（用户名由 Worker Variable <code>ADMIN_USERNAME</code> 指定，默认 <code>admin</code>；密码为管理员密码）。无需数据库或 SQL。</p>
 ${notice}
 <section><h2>添加 GitHub 仓库</h2>
 <form method="post" action="/admin/repos">

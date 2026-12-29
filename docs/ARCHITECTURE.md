@@ -36,6 +36,7 @@
 |---|---|---|---|
 | `REPO_KV` | KV Binding | 是 | 绑定 KV Namespace，保存仓库白名单 |
 | `TOKEN_SECRET` | Secret | 是 | ≥32 字节随机串，签发 HMAC 短期令牌 |
+| `ADMIN_USERNAME` | Variable | 否 | 管理员登录用户名，默认 `admin` |
 | `ADMIN_PASSWORD_HASH` | Secret | 是（管理页面） | 管理员 Basic Auth 的 PBKDF2 哈希；未设置则 `/admin` 返回 503 |
 | `RATE_LIMIT_PER_MIN` | Variable | 否 | 单 IP 每分钟上限，默认 60 |
 | `RATE_LIMIT_PER_HOUR` | Variable | 否 | 单 IP 每小时上限，默认 600 |
@@ -65,7 +66,7 @@
 
 无数据库指无 SQL/事务数据库；KV 仅存白名单。限流计数与字节预算只在当前 Worker isolate 内存中近似生效，无法跨 isolate 全局精确计量，也不能保证先于 Cloudflare Free 账户额度耗尽触发。请保留 Cloudflare Dashboard 用量监控，并建议配置一条 WAF 速率规则作为前置防护。
 
-动态令牌用于提高滥用成本，不证明客户端是官方 App。管理员 `/admin` 采用浏览器原生 Basic Auth（浏览器弹窗输入，用户名任意、密码为管理员密码），没有页面内登录表单，也没有复杂 Session/Cookie/CSRF 系统。
+动态令牌用于提高滥用成本，不证明客户端是官方 App。管理员 `/admin` 采用浏览器原生 Basic Auth（浏览器弹窗输入 `ADMIN_USERNAME` 指定的用户名与管理员密码，默认用户名 `admin`），没有页面内登录表单，也没有复杂 Session/Cookie/CSRF 系统；页面为奶白鸡蛋壳配色。
 
 ## 明确不做
 

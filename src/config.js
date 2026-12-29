@@ -19,6 +19,7 @@ function positiveInt(raw, fallback) {
 export function getConfig(env) {
   return {
     tokenSecret: env.TOKEN_SECRET || '',
+    adminUsername: String(env.ADMIN_USERNAME || 'admin').trim() || 'admin',
     adminPasswordHash: env.ADMIN_PASSWORD_HASH || '',
     ratePerMin: positiveInt(env.RATE_LIMIT_PER_MIN, 60),
     ratePerHour: positiveInt(env.RATE_LIMIT_PER_HOUR, 600),

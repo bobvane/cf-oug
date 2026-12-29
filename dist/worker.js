@@ -14,6 +14,7 @@ function positiveInt(raw, fallback) {
 function getConfig(env) {
   return {
     tokenSecret: env.TOKEN_SECRET || "",
+    adminUsername: String(env.ADMIN_USERNAME || "admin").trim() || "admin",
     adminPasswordHash: env.ADMIN_PASSWORD_HASH || "",
     ratePerMin: positiveInt(env.RATE_LIMIT_PER_MIN, 60),
     ratePerHour: positiveInt(env.RATE_LIMIT_PER_HOUR, 600),
@@ -178,7 +179,11 @@ async function requireAdmin(request, cfg) {
   }
   const idx = decoded.indexOf(":");
   if (idx < 0) throw fail("AUTH_INVALID", 401, "Invalid Basic Auth");
+  const username = decoded.slice(0, idx);
   const password = decoded.slice(idx + 1);
+  if (!equal(username, cfg.adminUsername)) {
+    throw fail("AUTH_INVALID", 401, "Invalid admin username");
+  }
   if (!await verifyPasswordHash(password, cfg.adminPasswordHash)) {
     throw fail("AUTH_INVALID", 401, "Invalid admin password");
   }
@@ -363,19 +368,22 @@ async function readRepoInput(request) {
 function page({ repos, error, message, cfg, stats }) {
   const list = (repos || []).map((r) => `<li><code>https://github.com/${esc(r)}</code>
     <form method="post" action="/admin/repos/delete" style="display:inline">
-      <input type="hidden" name="repo" value="${esc(r)}"><button type="submit">\u5220\u9664</button>
+      <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">\u5220\u9664</button>
     </form></li>`).join("") || '<li class="m">\u6682\u65E0\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93</li>';
   const notice = error ? `<p class="err">\u9519\u8BEF\uFF1A${esc(error)}</p>` : message ? `<p class="ok">${esc(message)}</p>` : "";
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF-OUG \u7BA1\u7406\u9762\u677F</title><style>
-body{font:14px/1.6 system-ui;background:#0f172a;color:#e2e8f0;padding:24px;max-width:820px}
-h1{font-size:20px}section{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:16px;margin-bottom:16px}
-input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0}
-button{cursor:pointer;background:#2563eb;border-color:#2563eb}button:hover{background:#1d4ed8}
-li{margin:8px 0}.m{color:#94a3b8}.err{color:#fca5a5}.ok{color:#86efac}pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:6px}
+body{font:14px/1.6 system-ui;background:#F4EFE6;color:#2E2A24;padding:24px;max-width:820px}
+h1{font-size:20px;color:#3B3126}section{background:#FFFDF8;border:1px solid #DED5C3;border-radius:8px;padding:16px;margin-bottom:16px}
+input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #C9BEA8;background:#FFFDF8;color:#2E2A24}
+button{cursor:pointer;background:#9C5A36;border-color:#9C5A36;color:#FFFDF8}button:hover{background:#7E4526}
+button.del{background:#F7E4DF;border-color:#D9A89E;color:#8F3528}button.del:hover{background:#EED2CA}
+li{margin:8px 0}.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
+pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px}
+code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
 </style><body>
 <h1>CF-OUG \u7BA1\u7406\u9762\u677F <span class="m">v${esc(PROTOCOL_VERSION)}</span></h1>
-<p class="m">\u767B\u5F55\u65B9\u5F0F\uFF1A\u6D4F\u89C8\u5668\u539F\u751F Basic Auth\uFF08\u7528\u6237\u540D\u4EFB\u610F\uFF0C\u5BC6\u7801\u4E3A\u7BA1\u7406\u5458\u5BC6\u7801\uFF09\u3002\u65E0\u9700\u6570\u636E\u5E93\u6216 SQL\u3002</p>
+<p class="m">\u767B\u5F55\u65B9\u5F0F\uFF1A\u6D4F\u89C8\u5668\u539F\u751F Basic Auth\uFF08\u7528\u6237\u540D\u7531 Worker Variable <code>ADMIN_USERNAME</code> \u6307\u5B9A\uFF0C\u9ED8\u8BA4 <code>admin</code>\uFF1B\u5BC6\u7801\u4E3A\u7BA1\u7406\u5458\u5BC6\u7801\uFF09\u3002\u65E0\u9700\u6570\u636E\u5E93\u6216 SQL\u3002</p>
 ${notice}
 <section><h2>\u6DFB\u52A0 GitHub \u4ED3\u5E93</h2>
 <form method="post" action="/admin/repos">

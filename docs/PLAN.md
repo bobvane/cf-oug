@@ -22,5 +22,6 @@
 
 ## 非关键选择
 
-- 管理员认证保留浏览器原生 Basic Auth（弹窗输入，用户名任意，密码对应 `ADMIN_PASSWORD_HASH`），不引入页面内登录表单、Session、Cookie 或 CSRF Token；写操作仅做轻量同源检查。
+- 管理员认证保留浏览器原生 Basic Auth（弹窗输入 `ADMIN_USERNAME` 指定的用户名，默认 `admin`，密码对应 `ADMIN_PASSWORD_HASH`），不引入页面内登录表单、Session、Cookie 或 CSRF Token；写操作仅做轻量同源检查。
+- 管理页面采用奶白鸡蛋壳配色（`#F4EFE6` 背景、深色文字），便于阅读。
 - KV 读取短缓存 5 秒，管理写操作立即同步当前 isolate 缓存；跨 isolate 最多 5 秒收敛，失败不放宽权限。

@@ -89,7 +89,11 @@ export async function requireAdmin(request, cfg) {
   try { decoded = dec.decode(unb64u(m[1])); } catch { throw fail('AUTH_INVALID', 401, 'Invalid Basic Auth'); }
   const idx = decoded.indexOf(':');
   if (idx < 0) throw fail('AUTH_INVALID', 401, 'Invalid Basic Auth');
+  const username = decoded.slice(0, idx);
   const password = decoded.slice(idx + 1);
+  if (!equal(username, cfg.adminUsername)) {
+    throw fail('AUTH_INVALID', 401, 'Invalid admin username');
+  }
   if (!(await verifyPasswordHash(password, cfg.adminPasswordHash))) {
     throw fail('AUTH_INVALID', 401, 'Invalid admin password');
   }

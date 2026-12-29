@@ -53,6 +53,7 @@
 | 名称 | 填写内容 |
 |---|---|
 | `TOKEN_SECRET` | 一段至少 32 位的随机字符串，用于签发短期令牌 |
+| `ADMIN_USERNAME` | 管理员登录用户名（Variable，默认 `admin`）；Basic Auth 用户名必须与此一致 |
 | `ADMIN_PASSWORD_HASH` | 管理员密码哈希，用于 `/admin` 登录；生成方法见下方 |
 
 生成 `TOKEN_SECRET`（在密码管理器生成，或在有 Node.js 的电脑上执行）：
@@ -87,7 +88,7 @@ node -e "const c=require('node:crypto');const p=process.argv[1];const it=100000;
 ## 5. 打开 Web 管理页面添加仓库
 
 1. 浏览器打开 `https://<你的地址>/admin`。
-2. **浏览器会弹出原生登录框**（不是页面内的登录表单）：用户名可填任意字符（例如 `admin`），密码填写第 4 步 `<你的强密码>`。
+2. **浏览器会弹出原生登录框**（不是页面内的登录表单）：用户名填写 `ADMIN_USERNAME`（未设置则填 `admin`），密码填写第 4 步 `<你的强密码>`。用户名或密码不正确都会返回 401。
 3. 进入管理页面后，在输入框中粘贴完整 GitHub 仓库地址：
    ```
    https://github.com/bobvane/hongguo-tv
@@ -145,7 +146,8 @@ curl -s -X POST https://<你的地址>/v1/auth/token \
 ## 9. 日常维护、一致性与常见问题
 
 - **增删仓库**：只需打开 `/admin` 页面操作，无需进入 Cloudflare 修改 Variables。
-- **改管理员密码**：重新执行第 4 步的一行命令生成新哈希，更新 Secret `ADMIN_PASSWORD_HASH`。
+- **改管理员密码**：重新执行第 4 步的一行命令生成哈希，更新 Secret `ADMIN_PASSWORD_HASH`。
+- **改登录用户名**：在 Worker Variable 中设置 `ADMIN_USERNAME`（例如 `bobvane`），保存部署后登录弹窗必须使用该用户名；不设置则默认为 `admin`。
 - **更新代码**：Fork 仓库同步上游后，复制新的 `dist/worker.js` 到 Dashboard 编辑器替换并部署；回滚粘贴旧版产物即可。
 - **KV 缓存与一致性**：为保证性能，白名单在 isolate 内缓存 5 秒；管理员添加/删除成功后会立即同步当前 isolate 缓存，其他 isolate 最多 5 秒收敛。缓存只在读取成功时更新，KV 失败不会放宽权限。
 - **查用量**：Cloudflare Dashboard → Workers & Pages → 你的 Worker → Metrics；KV → 你的 Namespace → Metrics。内部限流与字节预算只是当前 isolate 的近似值，不能保证先于平台免费额度耗尽触发。

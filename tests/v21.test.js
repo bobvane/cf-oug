@@ -205,6 +205,8 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     assert.ok(html.includes('https://github.com/bobvane/hongguo-tv'));
     assert.ok(html.includes('action="/admin/repos"'));
     assert.ok(html.includes('浏览器原生 Basic Auth'));
+    assert.ok(html.includes('background:#F4EFE6'), '奶白鸡蛋壳底色');
+    assert.ok(html.includes('ADMIN_USERNAME'));
 
     const list = await w.fetch('/admin/repos', { headers: ADMIN_HEADER });
     assert.deepEqual(await list.json(), { repos: ['bobvane/hongguo-tv'] });
@@ -226,6 +228,28 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     },
   });
   await assert.rejects(() => okStore.add('https://github.com/bobvane/cf-oug'), /KV 写入失败/);
+});
+
+test('管理员用户名校验：默认 admin，可通过 ADMIN_USERNAME 自定义', async () => {
+  const w = await makeWorker(null);
+  try {
+    const ok = await w.fetch('/admin', { headers: ADMIN_HEADER });
+    assert.equal(ok.status, 200);
+    const wrongUser = await w.fetch('/admin', {
+      headers: { authorization: `Basic ${b64u('anyone:AdminPass-12345678')}` },
+    });
+    assert.equal(wrongUser.status, 401);
+  } finally { await w.dispose(); }
+
+  const custom = await makeWorker(null, { ADMIN_USERNAME: 'bobvane' });
+  try {
+    const ok = await custom.fetch('/admin', {
+      headers: { authorization: `Basic ${b64u('bobvane:AdminPass-12345678')}` },
+    });
+    assert.equal(ok.status, 200);
+    const oldDefault = await custom.fetch('/admin', { headers: ADMIN_HEADER });
+    assert.equal(oldDefault.status, 401);
+  } finally { await custom.dispose(); }
 });
 
 test('所有下载类型遵循同一 KV 白名单，缓存过期后删除生效', async () => {

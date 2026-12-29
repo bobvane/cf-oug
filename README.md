@@ -24,9 +24,10 @@ CF-OUG 是一个跑在 **Cloudflare Workers** 上的个人 GitHub 下载加速�
 4. 创建 **KV Namespace**（例如 `cf-oug-repos`），回到 Worker → **Settings** → **Variables & Secrets** → **Bindings** 添加 KV 绑定，变量名必须为 **`REPO_KV`**。
 5. 在 Variables / Secrets 中配置：
    - `TOKEN_SECRET`（Secret）：至少 32 位随机字符串
+   - `ADMIN_USERNAME`（Variable，可选）：管理页面登录用户名，默认 `admin`
    - `ADMIN_PASSWORD_HASH`（Secret）：管理员密码哈希，生成命令见部署教程
    - 其余 `RATE_LIMIT_PER_MIN`、`RATE_LIMIT_PER_HOUR`、`DOWNLOAD_DAILY_BYTE_BUDGET` 均有默认值，可不填
-6. 打开 `https://<你的地址>/admin`（浏览器弹窗输入用户名任意、密码为管理员密码），填写 `https://github.com/owner/repo` 添加白名单即可开始使用。
+6. 打开 `https://<你的地址>/admin`（浏览器原生 Basic Auth 弹窗，用户名填 `ADMIN_USERNAME`，默认 `admin`，密码为管理员密码），填写 `https://github.com/owner/repo` 添加白名单即可开始使用。
 
 **不需要**创建 D1 数据库、执行 SQL、初始化管理员表或安装 Node.js/npm/Wrangler。
 
@@ -41,7 +42,7 @@ CF-OUG 是一个跑在 **Cloudflare Workers** 上的个人 GitHub 下载加速�
 | `GET/HEAD /gh/{o}/{r}/raw/{b64u(ref)}/{path}` | Raw 文件 |
 | `GET/HEAD /gh/{o}/{r}/archive/refs/{heads\|tags}/{b64u(ref)}.{zip\|tar.gz}` | Codeload 压缩包（不支持 Range） |
 | `GET/POST /gh/{o}/{r}.git/...` | 只读 Git（`git-upload-pack`），禁止 push |
-| `GET /admin` | Basic Auth 仓库管理页面（添加/删除/查看） |
+| `GET /admin` | Basic Auth 仓库管理页面（奶白鸡蛋壳配色，添加/删除/查看；用户名由 `ADMIN_USERNAME` 指定） |
 
 `b64u(tag)` 是 UTF-8 base64url 编码（无填充），例如 `v1.0.0` → `djEuMC4w`。
 
