@@ -4,6 +4,7 @@ import { json, fail } from './response.js';
 import { requireAdmin } from './auth.js';
 import { APP_VERSION } from './config.js';
 import { getVersionStatus } from './version.js';
+import { agentPrompt } from './agent-prompt.js';
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -48,6 +49,7 @@ function page({ repos, error, message, cfg, stats, version, origin }) {
   const repoHints = (repos || []).map(r => `<li><code>${base}/gh/${esc(r)}/releases/download/{b64u(tag)}/{asset}</code>
     <div class="m">令牌 scope：<code>asset:${esc(r)}/{tag}/{asset}</code>；或 <code>repo:${esc(r)}</code> 用于 Raw / Codeload / 只读 Git</div></li>`).join('')
     || '<li class="m">添加仓库后在此显示可直接使用的下载地址</li>';
+  const promptText = agentPrompt(origin, (repos || [])[0] || 'owner/repo');
   const notice = error ? `<p class="err">错误：${esc(error)}</p>`
     : message ? `<p class="ok">${esc(message)}</p>` : '';
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -90,6 +92,11 @@ ${notice}
 <p>已添加仓库的 Release 下载地址示例：</p>
 <ul class="left-list">${repoHints}</ul>
 </section>
+<section class="left"><h2>AI Agent 接入提示词</h2>
+<p class="m hint">把下面整段复制给 AI Agent（Claude Code / Codex 等），即可让它把项目的 GitHub 下载改成 CF-OUG 加速地址；已自动代入当前域名与白名单仓库。</p>
+<button type="button" id="copy-btn" onclick="copyPrompt()">复制提示词</button>
+<pre id="agent-prompt" class="left">${esc(promptText)}</pre>
+</section>
 <section class="left"><h2>运行状态（近似值）</h2><pre class="left">${esc([
   `单 IP 每分钟：${cfg.ratePerMin} 次`,
   `单 IP 每小时：${cfg.ratePerHour} 次`,
@@ -97,7 +104,16 @@ ${notice}
   `今日下载字节：${formatBytes(stats.bytesUsed)}`,
   `今日下载次数：${stats.downloads} 次`,
   `跟踪频率计数的 IP 条目数：${stats.trackedIps} 条`,
-].join('\n'))}</pre></section></body></html>`;
+].join('\n'))}</pre></section>
+<script>
+function copyPrompt(){
+  var t=document.getElementById('agent-prompt').textContent;
+  navigator.clipboard.writeText(t).then(function(){
+    var b=document.getElementById('copy-btn');b.textContent='已复制';
+    setTimeout(function(){b.textContent='复制提示词';},2000);
+  }).catch(function(){alert('复制失败，请手动选中复制');});
+}
+</script></body></html>`;
 }
 
 function respond(request, body, status, message, error) {

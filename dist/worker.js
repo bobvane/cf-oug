@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "0.1.3";
+var APP_VERSION = "0.1.4";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -401,6 +401,56 @@ async function getVersionStatus(env) {
   };
 }
 
+// src/agent-prompt.js
+var B64U_SAMPLE = "v0.9.7 \u2192 djAuOS43";
+function agentPrompt(base, exampleRepo = "owner/repo") {
+  const b = (base || "https://<\u4F60\u7684CF-OUG\u57DF\u540D>").replace(/\/+$/, "");
+  return `\u8BF7\u628A\u672C\u9879\u76EE\u7684 GitHub \u66F4\u65B0\u4E0E\u4E0B\u8F7D\u63A5\u5165 CF-OUG \u52A0\u901F\u7F51\u5173\u3002
+
+\u3010\u7F51\u5173\u3011
+- BASE = ${b}
+- \u524D\u63D0\uFF1A\u76EE\u6807\u4ED3\u5E93\u5DF2\u7531\u7BA1\u7406\u5458\u5728\u7F51\u5173\u52A0\u5165\u767D\u540D\u5355\uFF08\u4F60\u65E0\u9700\u5904\u7406\u767D\u540D\u5355\uFF0C\u4E5F\u4E0D\u8981\u5728\u5BA2\u6237\u7AEF\u5185\u7F6E\u4EFB\u4F55\u6C38\u4E45\u5BC6\u94A5/\u7BA1\u7406\u5458\u5BC6\u7801\uFF09\u3002
+- \u7F51\u5173\u4E0D\u63D0\u4F9B /v1/update \u6E05\u5355\u63A5\u53E3\uFF1B\u7248\u672C\u53F7 tag \u4E0E\u8D44\u4EA7\u6587\u4EF6\u540D\u4ECD\u7531\u9879\u76EE\u539F\u6709\u66F4\u65B0\u903B\u8F91\u7ED9\u51FA\u3002
+
+\u3010\u628A GitHub \u4E0B\u8F7D\u5730\u5740\u6539\u5199\u6210\u52A0\u901F\u5730\u5740\uFF08\u6838\u5FC3\uFF09\u3011
+\u539F\u59CB\u5730\u5740\u793A\u4F8B\uFF1A
+  https://github.com/${exampleRepo}/releases/download/v0.9.7/<asset\u6587\u4EF6\u540D>
+\u52A0\u901F\u5730\u5740\u683C\u5F0F\uFF1A
+  BASE/gh/{owner}/{repo}/releases/download/{b64u(tag)}/{asset}
+\u5176\u4E2D b64u(tag) = tag \u7684 UTF-8 base64url \u7F16\u7801\uFF08\u65E0 '=' \u586B\u5145\uFF09\uFF0C\u4F8B\u5982 ${B64U_SAMPLE}\u3002
+\u6240\u4EE5\u4E0A\u9762\u7684\u5B9E\u9645\u52A0\u901F\u5730\u5740\u4E3A\uFF1A
+  ${b}/gh/${exampleRepo}/releases/download/djAuOS43/<asset\u6587\u4EF6\u540D>
+\u6CE8\u610F\uFF1A\u4E0D\u8981\u628A\u539F\u59CB https://github.com/... \u5730\u5740\u7559\u5728\u5BA2\u6237\u7AEF\u5F53\u52A0\u901F\u5730\u5740\uFF0C\u5426\u5219\u4E0D\u4F1A\u8D70\u7F51\u5173\u3002
+
+\u3010\u77ED\u671F\u4EE4\u724C\uFF0815 \u5206\u949F\uFF0C\u7A0B\u5E8F\u81EA\u52A8\u7533\u8BF7/\u7F13\u5B58/\u7EED\u671F\uFF09\u3011
+- \u7533\u8BF7\uFF1APOST ${b}/v1/auth/token
+  Content-Type: application/json
+  Body: {"scope":"repo:${exampleRepo}"}   // \u63A8\u8350\uFF0C\u4E00\u4E2A\u4EE4\u724C\u8986\u76D6\u8BE5\u4ED3\u5E93\u5168\u90E8\u4E0B\u8F7D
+  \uFF08\u4E5F\u53EF\u6700\u5C0F\u6743\u9650\uFF1A{"scope":"asset:owner/repo/<\u539F\u59CBtag>/<asset>"}\uFF09
+- \u8FD4\u56DE\uFF1A{"token":"...","expires_in":900,"scope":"..."}
+- \u6240\u6709\u4E0B\u8F7D\u8BF7\u6C42\u5934\u5E26\uFF1AAuthorization: Bearer <token>
+- \u4EE4\u724C scope \u4E2D\u7528\u539F\u59CB tag\uFF08\u5982 v0.9.7\uFF09\uFF0CURL \u8DEF\u5F84\u4E2D\u7528\u7F16\u7801\u540E\u7684 b64u(tag)\uFF08\u5982 djAuOS43\uFF09\uFF0C\u4E0D\u8981\u6DF7\u6DC6\u3002
+- \u4EE4\u724C\u5230\u671F\u524D\u5237\u65B0\uFF0C401 \u65F6\u5F3A\u5236\u5237\u65B0\u5E76\u91CD\u8BD5\u4E00\u6B21\u3002
+
+\u3010\u5176\u4ED6\u4E0B\u8F7D\u8DEF\u5F84\u3011
+- Raw \u6587\u4EF6\uFF1AGET/HEAD ${b}/gh/{owner}/{repo}/raw/{b64u(ref)}/{path}
+- Codeload \u538B\u7F29\u5305\uFF1AGET/HEAD ${b}/gh/{owner}/{repo}/archive/refs/{heads|tags}/{b64u(ref)}.{zip|tar.gz}\uFF08\u4E0D\u652F\u6301 Range\uFF09
+- \u53EA\u8BFB Git\uFF1Agit clone ${b}/gh/{owner}/{repo}.git\uFF08\u9700 repo \u8303\u56F4\u4EE4\u724C\uFF0C\u901A\u8FC7 http.extraHeader \u4F20 Authorization\uFF1B\u7981\u6B62 push\uFF09
+- \u516C\u5F00\u63A5\u53E3\uFF1AGET ${b}/healthz \u2192 "ok"\uFF1BGET ${b}/v1/status \u2192 {"protocol_version":"v1","ok":true,"limits":{...}}
+
+\u3010\u4E0B\u8F7D\u4E0E\u5BB9\u9519\u3011
+- Release / Raw \u652F\u6301\u5355\u6BB5 Range\uFF08206/416\uFF09\u3001If-Range\u3001If-None-Match/If-Modified-Since\uFF1B\u900F\u4F20 Range \u652F\u6301\u65AD\u70B9\u7EED\u4F20\uFF0C\u4E0D\u6574\u5305\u7F13\u51B2\u3002
+- \u7F51\u5173\u5904\u7406\u4E0A\u6E38\u91CD\u5B9A\u5411\u5E76\u9690\u85CF\u7B7E\u540D\u53C2\u6570\uFF1B\u5BA2\u6237\u7AEF\u4E0D\u8981\u81EA\u5DF1\u8DDF\u968F\u539F\u59CB GitHub 302\u3002
+- \u9519\u8BEF\u683C\u5F0F {"error":{"code":"...","message":"..."}}\uFF1A
+  401\u2192\u5237\u65B0\u4EE4\u724C\u91CD\u8BD5\uFF1B416\u2192Range \u8D8A\u754C\uFF0C\u6539\u5B8C\u6574\u4E0B\u8F7D\uFF1B429\u2192\u6307\u6570\u9000\u907F\u6700\u591A 3 \u6B21\uFF1B502/503\u2192\u9000\u907F\u91CD\u8BD5\uFF0C\u53EF\u4FDD\u7559\u76F4\u8FDE GitHub \u4F5C\u4E3A\u53EF\u9009\u515C\u5E95\u3002
+- \u4E0B\u8F7D\u5B8C\u6210\u540E\u4ECD\u6309\u9879\u76EE\u539F\u6709\u903B\u8F91\u6821\u9A8C SHA-256 / \u7B7E\u540D\uFF0C\u4E0D\u8981\u56E0\u8D70\u7F51\u5173\u800C\u8DF3\u8FC7\u3002
+
+\u3010\u5B9E\u73B0\u8981\u6C42\u4E0E\u9A8C\u6536\u3011
+1. \u5B9E\u73B0 b64u() \u4E0E TokenManager\uFF0C\u4FEE\u6539\u9879\u76EE\u4E2D\u7684 GitHub \u4E0B\u8F7D URL \u62FC\u63A5\u903B\u8F91\u3002
+2. \u62A5\u544A\u4FEE\u6539\u4E86\u54EA\u4E9B\u6587\u4EF6\u3001b64u \u4E0E\u4EE4\u724C\u5B9E\u73B0\u4F4D\u7F6E\u3002
+3. \u9A8C\u8BC1\uFF1A\u7533\u8BF7\u4EE4\u724C \u2192 \u5E26 Bearer \u8BF7\u6C42 ${b}/gh/${exampleRepo}/releases/download/djAuOS43/<asset\u6587\u4EF6\u540D> \u2192 \u5E26 Range \u8FD4\u56DE 206 \u2192 \u6821\u9A8C SHA-256\u3002`;
+}
+
 // src/admin.js
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -438,6 +488,7 @@ function page({ repos, error, message, cfg, stats, version, origin }) {
     </form></li>`).join("") || '<li class="m">\u6682\u65E0\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93</li>';
   const repoHints = (repos || []).map((r) => `<li><code>${base}/gh/${esc(r)}/releases/download/{b64u(tag)}/{asset}</code>
     <div class="m">\u4EE4\u724C scope\uFF1A<code>asset:${esc(r)}/{tag}/{asset}</code>\uFF1B\u6216 <code>repo:${esc(r)}</code> \u7528\u4E8E Raw / Codeload / \u53EA\u8BFB Git</div></li>`).join("") || '<li class="m">\u6DFB\u52A0\u4ED3\u5E93\u540E\u5728\u6B64\u663E\u793A\u53EF\u76F4\u63A5\u4F7F\u7528\u7684\u4E0B\u8F7D\u5730\u5740</li>';
+  const promptText = agentPrompt(origin, (repos || [])[0] || "owner/repo");
   const notice = error ? `<p class="err">\u9519\u8BEF\uFF1A${esc(error)}</p>` : message ? `<p class="ok">${esc(message)}</p>` : "";
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF-OUG \u7BA1\u7406\u9762\u677F</title><style>
@@ -479,6 +530,11 @@ ${notice}
 <p>\u5DF2\u6DFB\u52A0\u4ED3\u5E93\u7684 Release \u4E0B\u8F7D\u5730\u5740\u793A\u4F8B\uFF1A</p>
 <ul class="left-list">${repoHints}</ul>
 </section>
+<section class="left"><h2>AI Agent \u63A5\u5165\u63D0\u793A\u8BCD</h2>
+<p class="m hint">\u628A\u4E0B\u9762\u6574\u6BB5\u590D\u5236\u7ED9 AI Agent\uFF08Claude Code / Codex \u7B49\uFF09\uFF0C\u5373\u53EF\u8BA9\u5B83\u628A\u9879\u76EE\u7684 GitHub \u4E0B\u8F7D\u6539\u6210 CF-OUG \u52A0\u901F\u5730\u5740\uFF1B\u5DF2\u81EA\u52A8\u4EE3\u5165\u5F53\u524D\u57DF\u540D\u4E0E\u767D\u540D\u5355\u4ED3\u5E93\u3002</p>
+<button type="button" id="copy-btn" onclick="copyPrompt()">\u590D\u5236\u63D0\u793A\u8BCD</button>
+<pre id="agent-prompt" class="left">${esc(promptText)}</pre>
+</section>
 <section class="left"><h2>\u8FD0\u884C\u72B6\u6001\uFF08\u8FD1\u4F3C\u503C\uFF09</h2><pre class="left">${esc([
     `\u5355 IP \u6BCF\u5206\u949F\uFF1A${cfg.ratePerMin} \u6B21`,
     `\u5355 IP \u6BCF\u5C0F\u65F6\uFF1A${cfg.ratePerHour} \u6B21`,
@@ -486,7 +542,16 @@ ${notice}
     `\u4ECA\u65E5\u4E0B\u8F7D\u5B57\u8282\uFF1A${formatBytes(stats.bytesUsed)}`,
     `\u4ECA\u65E5\u4E0B\u8F7D\u6B21\u6570\uFF1A${stats.downloads} \u6B21`,
     `\u8DDF\u8E2A\u9891\u7387\u8BA1\u6570\u7684 IP \u6761\u76EE\u6570\uFF1A${stats.trackedIps} \u6761`
-  ].join("\n"))}</pre></section></body></html>`;
+  ].join("\n"))}</pre></section>
+<script>
+function copyPrompt(){
+  var t=document.getElementById('agent-prompt').textContent;
+  navigator.clipboard.writeText(t).then(function(){
+    var b=document.getElementById('copy-btn');b.textContent='\u5DF2\u590D\u5236';
+    setTimeout(function(){b.textContent='\u590D\u5236\u63D0\u793A\u8BCD';},2000);
+  }).catch(function(){alert('\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u9009\u4E2D\u590D\u5236');});
+}
+</script></body></html>`;
 }
 function respond(request, body, status, message, error) {
   const wantsJson = (request.headers.get("accept") || "").includes("application/json") || (request.headers.get("content-type") || "").includes("application/json");
