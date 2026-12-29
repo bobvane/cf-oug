@@ -35,8 +35,9 @@ function formatBytes(n) {
   return `${v} 字节`;
 }
 
-function page({ repos, error, message, cfg, stats, version }) {
+function page({ repos, error, message, cfg, stats, version, origin }) {
   const v = version || { current: APP_VERSION, updateAvailable: false };
+  const base = esc(origin || 'https://<你的域名>');
   const dot = v.updateAvailable
     ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="原仓库有新版本 v${esc(v.latest)}，点击查看 Release">●</a>`
     : '';
@@ -44,6 +45,9 @@ function page({ repos, error, message, cfg, stats, version }) {
     <form method="post" action="/admin/repos/delete" class="inline">
       <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">删除</button>
     </form></li>`).join('') || '<li class="m">暂无允许加速的仓库</li>';
+  const repoHints = (repos || []).map(r => `<li><code>${base}/gh/${esc(r)}/releases/download/{b64u(tag)}/{asset}</code>
+    <div class="m">令牌 scope：<code>asset:${esc(r)}/{tag}/{asset}</code>；或 <code>repo:${esc(r)}</code> 用于 Raw / Codeload / 只读 Git</div></li>`).join('')
+    || '<li class="m">添加仓库后在此显示可直接使用的下载地址</li>';
   const notice = error ? `<p class="err">错误：${esc(error)}</p>`
     : message ? `<p class="ok">${esc(message)}</p>` : '';
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -58,7 +62,8 @@ form.inline{display:inline-flex;margin:0}
 ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 .m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
 pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
-section.left,pre.left{text-align:left}
+section.left,pre.left,ul.left-list,ul.left-list li{text-align:left}
+ul.left-list li{display:block;margin:10px 0}
 code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
 .ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
 .dot:hover{color:#A31818}
@@ -71,6 +76,19 @@ ${notice}
   <button type="submit">添加</button>
 </form></section>
 <section><h2>允许加速的仓库（${(repos || []).length}）</h2><ul>${list}</ul></section>
+<section class="left"><h2>加速地址使用提示</h2>
+<p>当前服务地址：<code>${base}</code>。下载前先请求 <code>POST ${base}/v1/auth/token</code>，Body 填 <code>{"scope":"repo:owner/repo"}</code> 或 <code>{"scope":"asset:owner/repo/tag/asset"}</code>，再在请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>。<code>{b64u(tag)}</code> 为 tag 的 UTF-8 base64url（无填充，如 <code>v1.0.0 → djEuMC4w</code>）。</p>
+<pre class="left">${esc([
+  `健康检查：GET ${origin || 'https://<你的域名>'}/healthz`,
+  `服务状态：GET ${origin || 'https://<你的域名>'}/v1/status`,
+  `Release 下载：GET ${origin || 'https://<你的域名>'}/gh/{owner}/{repo}/releases/download/{b64u(tag)}/{asset}（支持 Range）`,
+  `Raw 文件：GET ${origin || 'https://<你的域名>'}/gh/{owner}/{repo}/raw/{b64u(ref)}/{path}`,
+  `Codeload 压缩包：GET ${origin || 'https://<你的域名>'}/gh/{owner}/{repo}/archive/refs/tags/{b64u(tag)}.zip（不支持 Range）`,
+  `只读 Git 克隆：git clone ${origin || 'https://<你的域名>'}/gh/{owner}/{repo}.git（需 repo 范围令牌）`,
+].join('\n'))}</pre>
+<p>已添加仓库的 Release 下载地址示例：</p>
+<ul class="left-list">${repoHints}</ul>
+</section>
 <section class="left"><h2>运行状态（近似值）</h2><pre class="left">${esc([
   `单 IP 每分钟：${cfg.ratePerMin} 次`,
   `单 IP 每小时：${cfg.ratePerHour} 次`,
@@ -114,7 +132,7 @@ export async function handleAdmin(request, env, cfg, store, path, url, nowSec, l
   await requireAdmin(request, cfg);
   const stats = limiter.stats(nowSec);
   const version = await getVersionStatus(env);
-  const ctx = { cfg, stats, version };
+  const ctx = { cfg, stats, version, origin: new URL(request.url).origin };
 
   if (path === '/admin/repos' && request.method === 'GET') {
     return json({ repos: await store.list() });

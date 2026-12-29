@@ -208,14 +208,18 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     assert.ok(html.includes('https://github.com/bobvane/hongguo-tv'));
     assert.ok(html.includes('action="/admin/repos"'));
     assert.ok(html.includes('background:#F4EFE6'), '奶白鸡蛋壳底色');
-    assert.ok(html.includes('v0.1.1'));
+    assert.ok(html.includes('v0.1.2'));
     assert.ok(html.includes('单 IP 每分钟：120 次'));
     assert.ok(html.includes('单 IP 每小时：1200 次'));
     assert.ok(html.includes('每日字节预算：'));
     assert.ok(html.includes('今日下载字节：'));
     assert.ok(html.includes('今日下载次数：'));
     assert.ok(html.includes('跟踪频率计数的 IP 条目数：'));
-    assert.ok(html.includes('section.left,pre.left{text-align:left}'));
+    assert.ok(html.includes('section.left,pre.left,ul.left-list'));
+    assert.ok(html.includes('加速地址使用提示'));
+    assert.ok(html.includes('http://localhost/gh/bobvane/hongguo-tv/releases/download/{b64u(tag)}/{asset}'));
+    assert.ok(html.includes('asset:bobvane/hongguo-tv/{tag}/{asset}'));
+    assert.ok(html.includes('POST http://localhost/v1/auth/token'));
     assert.ok(!html.includes('isolate_stats') && !html.includes('per_min') && !html.includes('day'));
 
     const list = await w.fetch('/admin/repos', { headers: ADMIN_HEADER });
@@ -259,7 +263,7 @@ test('管理页版本读取原仓库 Releases：有新版本显示红点，居�
     const h = await w.fetch('/admin', { headers: ADMIN_HEADER });
     assert.equal(h.status, 200);
     const html = await h.text();
-    assert.ok(html.includes('v0.1.1'), '显示应用版本而非 vv1');
+    assert.ok(html.includes('v0.1.2'), '显示应用版本而非 vv1');
     assert.ok(html.includes('class="dot"'), '有更高 Release 时显示红点');
     assert.ok(html.includes('text-align:center'), '整体居中');
     assert.ok(!html.includes('登录方式：'), '移除登录说明');

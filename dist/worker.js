@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "0.1.1";
+var APP_VERSION = "0.1.2";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -428,13 +428,16 @@ function formatBytes(n) {
   if (v >= 1024) return `${(v / 1024).toFixed(2)} KiB\uFF08${v} \u5B57\u8282\uFF09`;
   return `${v} \u5B57\u8282`;
 }
-function page({ repos, error, message, cfg, stats, version }) {
+function page({ repos, error, message, cfg, stats, version, origin }) {
   const v = version || { current: APP_VERSION, updateAvailable: false };
+  const base = esc(origin || "https://<\u4F60\u7684\u57DF\u540D>");
   const dot = v.updateAvailable ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="\u539F\u4ED3\u5E93\u6709\u65B0\u7248\u672C v${esc(v.latest)}\uFF0C\u70B9\u51FB\u67E5\u770B Release">\u25CF</a>` : "";
   const list = (repos || []).map((r) => `<li><code>https://github.com/${esc(r)}</code>
     <form method="post" action="/admin/repos/delete" class="inline">
       <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">\u5220\u9664</button>
     </form></li>`).join("") || '<li class="m">\u6682\u65E0\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93</li>';
+  const repoHints = (repos || []).map((r) => `<li><code>${base}/gh/${esc(r)}/releases/download/{b64u(tag)}/{asset}</code>
+    <div class="m">\u4EE4\u724C scope\uFF1A<code>asset:${esc(r)}/{tag}/{asset}</code>\uFF1B\u6216 <code>repo:${esc(r)}</code> \u7528\u4E8E Raw / Codeload / \u53EA\u8BFB Git</div></li>`).join("") || '<li class="m">\u6DFB\u52A0\u4ED3\u5E93\u540E\u5728\u6B64\u663E\u793A\u53EF\u76F4\u63A5\u4F7F\u7528\u7684\u4E0B\u8F7D\u5730\u5740</li>';
   const notice = error ? `<p class="err">\u9519\u8BEF\uFF1A${esc(error)}</p>` : message ? `<p class="ok">${esc(message)}</p>` : "";
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF-OUG \u7BA1\u7406\u9762\u677F</title><style>
@@ -448,7 +451,8 @@ form.inline{display:inline-flex;margin:0}
 ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 .m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
 pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
-section.left,pre.left{text-align:left}
+section.left,pre.left,ul.left-list,ul.left-list li{text-align:left}
+ul.left-list li{display:block;margin:10px 0}
 code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
 .ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
 .dot:hover{color:#A31818}
@@ -461,6 +465,19 @@ ${notice}
   <button type="submit">\u6DFB\u52A0</button>
 </form></section>
 <section><h2>\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93\uFF08${(repos || []).length}\uFF09</h2><ul>${list}</ul></section>
+<section class="left"><h2>\u52A0\u901F\u5730\u5740\u4F7F\u7528\u63D0\u793A</h2>
+<p>\u5F53\u524D\u670D\u52A1\u5730\u5740\uFF1A<code>${base}</code>\u3002\u4E0B\u8F7D\u524D\u5148\u8BF7\u6C42 <code>POST ${base}/v1/auth/token</code>\uFF0CBody \u586B <code>{"scope":"repo:owner/repo"}</code> \u6216 <code>{"scope":"asset:owner/repo/tag/asset"}</code>\uFF0C\u518D\u5728\u8BF7\u6C42\u5934\u5E26 <code>Authorization: Bearer &lt;\u4EE4\u724C&gt;</code>\u3002<code>{b64u(tag)}</code> \u4E3A tag \u7684 UTF-8 base64url\uFF08\u65E0\u586B\u5145\uFF0C\u5982 <code>v1.0.0 \u2192 djEuMC4w</code>\uFF09\u3002</p>
+<pre class="left">${esc([
+    `\u5065\u5EB7\u68C0\u67E5\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/healthz`,
+    `\u670D\u52A1\u72B6\u6001\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/v1/status`,
+    `Release \u4E0B\u8F7D\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}/releases/download/{b64u(tag)}/{asset}\uFF08\u652F\u6301 Range\uFF09`,
+    `Raw \u6587\u4EF6\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}/raw/{b64u(ref)}/{path}`,
+    `Codeload \u538B\u7F29\u5305\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}/archive/refs/tags/{b64u(tag)}.zip\uFF08\u4E0D\u652F\u6301 Range\uFF09`,
+    `\u53EA\u8BFB Git \u514B\u9686\uFF1Agit clone ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}.git\uFF08\u9700 repo \u8303\u56F4\u4EE4\u724C\uFF09`
+  ].join("\n"))}</pre>
+<p>\u5DF2\u6DFB\u52A0\u4ED3\u5E93\u7684 Release \u4E0B\u8F7D\u5730\u5740\u793A\u4F8B\uFF1A</p>
+<ul class="left-list">${repoHints}</ul>
+</section>
 <section class="left"><h2>\u8FD0\u884C\u72B6\u6001\uFF08\u8FD1\u4F3C\u503C\uFF09</h2><pre class="left">${esc([
     `\u5355 IP \u6BCF\u5206\u949F\uFF1A${cfg.ratePerMin} \u6B21`,
     `\u5355 IP \u6BCF\u5C0F\u65F6\uFF1A${cfg.ratePerHour} \u6B21`,
@@ -499,7 +516,7 @@ async function handleAdmin(request, env, cfg, store, path, url, nowSec, limiter2
   await requireAdmin(request, cfg);
   const stats = limiter2.stats(nowSec);
   const version = await getVersionStatus(env);
-  const ctx = { cfg, stats, version };
+  const ctx = { cfg, stats, version, origin: new URL(request.url).origin };
   if (path === "/admin/repos" && request.method === "GET") {
     return json({ repos: await store.list() });
   }
