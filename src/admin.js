@@ -27,6 +27,14 @@ async function readRepoInput(request) {
   return String(fd.get('repo') || '');
 }
 
+function formatBytes(n) {
+  const v = Number(n) || 0;
+  if (v >= 1073741824) return `${(v / 1073741824).toFixed(2)} GiB（${v} 字节）`;
+  if (v >= 1048576) return `${(v / 1048576).toFixed(2)} MiB（${v} 字节）`;
+  if (v >= 1024) return `${(v / 1024).toFixed(2)} KiB（${v} 字节）`;
+  return `${v} 字节`;
+}
+
 function page({ repos, error, message, cfg, stats, version }) {
   const v = version || { current: APP_VERSION, updateAvailable: false };
   const dot = v.updateAvailable
@@ -50,6 +58,7 @@ form.inline{display:inline-flex;margin:0}
 ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 .m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
 pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
+section.left,pre.left{text-align:left}
 code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
 .ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
 .dot:hover{color:#A31818}
@@ -62,10 +71,14 @@ ${notice}
   <button type="submit">添加</button>
 </form></section>
 <section><h2>允许加速的仓库（${(repos || []).length}）</h2><ul>${list}</ul></section>
-<section><h2>运行状态（近似值）</h2><pre>${esc(JSON.stringify({
-    limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
-    isolate_stats: stats,
-  }, null, 2))}</pre></section></body></html>`;
+<section class="left"><h2>运行状态（近似值）</h2><pre class="left">${esc([
+  `单 IP 每分钟：${cfg.ratePerMin} 次`,
+  `单 IP 每小时：${cfg.ratePerHour} 次`,
+  `每日字节预算：${formatBytes(cfg.dailyByteBudget)}`,
+  `今日下载字节：${formatBytes(stats.bytesUsed)}`,
+  `今日下载次数：${stats.downloads} 次`,
+  `跟踪频率计数的 IP 条目数：${stats.trackedIps} 条`,
+].join('\n'))}</pre></section></body></html>`;
 }
 
 function respond(request, body, status, message, error) {

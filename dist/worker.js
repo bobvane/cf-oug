@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "0.1.0";
+var APP_VERSION = "0.1.1";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -421,6 +421,13 @@ async function readRepoInput(request) {
   const fd = await request.formData();
   return String(fd.get("repo") || "");
 }
+function formatBytes(n) {
+  const v = Number(n) || 0;
+  if (v >= 1073741824) return `${(v / 1073741824).toFixed(2)} GiB\uFF08${v} \u5B57\u8282\uFF09`;
+  if (v >= 1048576) return `${(v / 1048576).toFixed(2)} MiB\uFF08${v} \u5B57\u8282\uFF09`;
+  if (v >= 1024) return `${(v / 1024).toFixed(2)} KiB\uFF08${v} \u5B57\u8282\uFF09`;
+  return `${v} \u5B57\u8282`;
+}
 function page({ repos, error, message, cfg, stats, version }) {
   const v = version || { current: APP_VERSION, updateAvailable: false };
   const dot = v.updateAvailable ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="\u539F\u4ED3\u5E93\u6709\u65B0\u7248\u672C v${esc(v.latest)}\uFF0C\u70B9\u51FB\u67E5\u770B Release">\u25CF</a>` : "";
@@ -441,6 +448,7 @@ form.inline{display:inline-flex;margin:0}
 ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 .m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
 pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
+section.left,pre.left{text-align:left}
 code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
 .ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
 .dot:hover{color:#A31818}
@@ -453,10 +461,14 @@ ${notice}
   <button type="submit">\u6DFB\u52A0</button>
 </form></section>
 <section><h2>\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93\uFF08${(repos || []).length}\uFF09</h2><ul>${list}</ul></section>
-<section><h2>\u8FD0\u884C\u72B6\u6001\uFF08\u8FD1\u4F3C\u503C\uFF09</h2><pre>${esc(JSON.stringify({
-    limits: { per_min: cfg.ratePerMin, per_hour: cfg.ratePerHour, daily_bytes: cfg.dailyByteBudget },
-    isolate_stats: stats
-  }, null, 2))}</pre></section></body></html>`;
+<section class="left"><h2>\u8FD0\u884C\u72B6\u6001\uFF08\u8FD1\u4F3C\u503C\uFF09</h2><pre class="left">${esc([
+    `\u5355 IP \u6BCF\u5206\u949F\uFF1A${cfg.ratePerMin} \u6B21`,
+    `\u5355 IP \u6BCF\u5C0F\u65F6\uFF1A${cfg.ratePerHour} \u6B21`,
+    `\u6BCF\u65E5\u5B57\u8282\u9884\u7B97\uFF1A${formatBytes(cfg.dailyByteBudget)}`,
+    `\u4ECA\u65E5\u4E0B\u8F7D\u5B57\u8282\uFF1A${formatBytes(stats.bytesUsed)}`,
+    `\u4ECA\u65E5\u4E0B\u8F7D\u6B21\u6570\uFF1A${stats.downloads} \u6B21`,
+    `\u8DDF\u8E2A\u9891\u7387\u8BA1\u6570\u7684 IP \u6761\u76EE\u6570\uFF1A${stats.trackedIps} \u6761`
+  ].join("\n"))}</pre></section></body></html>`;
 }
 function respond(request, body, status, message, error) {
   const wantsJson = (request.headers.get("accept") || "").includes("application/json") || (request.headers.get("content-type") || "").includes("application/json");
