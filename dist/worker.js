@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "0.1.4";
+var APP_VERSION = "0.1.5";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -480,14 +480,11 @@ function formatBytes(n) {
 }
 function page({ repos, error, message, cfg, stats, version, origin }) {
   const v = version || { current: APP_VERSION, updateAvailable: false };
-  const base = esc(origin || "https://<\u4F60\u7684\u57DF\u540D>");
   const dot = v.updateAvailable ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="\u539F\u4ED3\u5E93\u6709\u65B0\u7248\u672C v${esc(v.latest)}\uFF0C\u70B9\u51FB\u67E5\u770B Release">\u25CF</a>` : "";
   const list = (repos || []).map((r) => `<li><code>https://github.com/${esc(r)}</code>
     <form method="post" action="/admin/repos/delete" class="inline">
       <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">\u5220\u9664</button>
     </form></li>`).join("") || '<li class="m">\u6682\u65E0\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93</li>';
-  const repoHints = (repos || []).map((r) => `<li><code>${base}/gh/${esc(r)}/releases/download/{b64u(tag)}/{asset}</code>
-    <div class="m">\u4EE4\u724C scope\uFF1A<code>asset:${esc(r)}/{tag}/{asset}</code>\uFF1B\u6216 <code>repo:${esc(r)}</code> \u7528\u4E8E Raw / Codeload / \u53EA\u8BFB Git</div></li>`).join("") || '<li class="m">\u6DFB\u52A0\u4ED3\u5E93\u540E\u5728\u6B64\u663E\u793A\u53EF\u76F4\u63A5\u4F7F\u7528\u7684\u4E0B\u8F7D\u5730\u5740</li>';
   const promptText = agentPrompt(origin, (repos || [])[0] || "owner/repo");
   const notice = error ? `<p class="err">\u9519\u8BEF\uFF1A${esc(error)}</p>` : message ? `<p class="ok">${esc(message)}</p>` : "";
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -502,8 +499,7 @@ form.inline{display:inline-flex;margin:0}
 ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
 .m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}.hint{font-size:13px;margin:10px auto 0}
 pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
-section.left,pre.left,ul.left-list,ul.left-list li{text-align:left}
-ul.left-list li{display:block;margin:10px 0}
+section.left,pre.left{text-align:left}
 code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
 .ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
 .dot:hover{color:#A31818}
@@ -517,19 +513,6 @@ ${notice}
 </form>
 <p class="m hint">\u6B64\u5904\u53EA\u586B\u4ED3\u5E93\u5730\u5740\uFF0C\u4F8B\u5982 <code>https://github.com/bobvane/hongguo-tv</code>\uFF1B\u4E0D\u8981\u586B\u5177\u4F53\u7248\u672C\u6216 APK \u6587\u4EF6\u540D\u3002\u586B\u4E00\u6B21\u540E\u8BE5\u4ED3\u5E93\u5168\u90E8 Release / Raw / Codeload / \u53EA\u8BFB Git \u5747\u5141\u8BB8\u52A0\u901F\uFF0C\u540E\u7EED\u65B0\u7248\u672C\u65E0\u9700\u518D\u4FEE\u6539\u3002</p></section>
 <section><h2>\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93\uFF08${(repos || []).length}\uFF09</h2><ul>${list}</ul></section>
-<section class="left"><h2>\u52A0\u901F\u5730\u5740\u4F7F\u7528\u63D0\u793A</h2>
-<p>\u5F53\u524D\u670D\u52A1\u5730\u5740\uFF1A<code>${base}</code>\u3002\u4E0B\u8F7D\u524D\u5148\u8BF7\u6C42 <code>POST ${base}/v1/auth/token</code>\uFF0CBody \u586B <code>{"scope":"repo:owner/repo"}</code> \u6216 <code>{"scope":"asset:owner/repo/tag/asset"}</code>\uFF0C\u518D\u5728\u8BF7\u6C42\u5934\u5E26 <code>Authorization: Bearer &lt;\u4EE4\u724C&gt;</code>\u3002<code>{b64u(tag)}</code> \u4E3A tag \u7684 UTF-8 base64url\uFF08\u65E0\u586B\u5145\uFF0C\u5982 <code>v1.0.0 \u2192 djEuMC4w</code>\uFF09\u3002</p>
-<pre class="left">${esc([
-    `\u5065\u5EB7\u68C0\u67E5\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/healthz`,
-    `\u670D\u52A1\u72B6\u6001\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/v1/status`,
-    `Release \u4E0B\u8F7D\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}/releases/download/{b64u(tag)}/{asset}\uFF08\u652F\u6301 Range\uFF09`,
-    `Raw \u6587\u4EF6\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}/raw/{b64u(ref)}/{path}`,
-    `Codeload \u538B\u7F29\u5305\uFF1AGET ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}/archive/refs/tags/{b64u(tag)}.zip\uFF08\u4E0D\u652F\u6301 Range\uFF09`,
-    `\u53EA\u8BFB Git \u514B\u9686\uFF1Agit clone ${origin || "https://<\u4F60\u7684\u57DF\u540D>"}/gh/{owner}/{repo}.git\uFF08\u9700 repo \u8303\u56F4\u4EE4\u724C\uFF09`
-  ].join("\n"))}</pre>
-<p>\u5DF2\u6DFB\u52A0\u4ED3\u5E93\u7684 Release \u4E0B\u8F7D\u5730\u5740\u793A\u4F8B\uFF1A</p>
-<ul class="left-list">${repoHints}</ul>
-</section>
 <section class="left"><h2>AI Agent \u63A5\u5165\u63D0\u793A\u8BCD</h2>
 <p class="m hint">\u628A\u4E0B\u9762\u6574\u6BB5\u590D\u5236\u7ED9 AI Agent\uFF08Claude Code / Codex \u7B49\uFF09\uFF0C\u5373\u53EF\u8BA9\u5B83\u628A\u9879\u76EE\u7684 GitHub \u4E0B\u8F7D\u6539\u6210 CF-OUG \u52A0\u901F\u5730\u5740\uFF1B\u5DF2\u81EA\u52A8\u4EE3\u5165\u5F53\u524D\u57DF\u540D\u4E0E\u767D\u540D\u5355\u4ED3\u5E93\u3002</p>
 <button type="button" id="copy-btn" onclick="copyPrompt()">\u590D\u5236\u63D0\u793A\u8BCD</button>
