@@ -51,7 +51,7 @@
 - `GET /healthz`：`ok`，不鉴权、不限流。
 - `GET /v1/status`：公开只读 JSON（协议版本、当前限制），不暴露白名单。
 - `POST /v1/auth/token`：`{"scope":"repo:owner/repo"}` 或 `{"scope":"asset:owner/repo/tag/asset"}`，按 KV 白名单校验后签发 15 分钟 HMAC-SHA256 令牌；单 IP 20 次/小时。
-- `GET /admin`：浏览器原生 Basic Auth；展示仓库列表、添加表单、删除按钮与当前限制配置（配置值与 KV 白名单数量，不展示无全局意义的 isolate 内存计数）；POST 写操作同时校验同源（`Origin` / `Sec-Fetch-Site`）。页面为奶白鸡蛋壳配色、整体居中；标题显示当前版本 `v<APP_VERSION>`，每次打开页面读取原仓库 `releases/latest`（60 秒短缓存），若有更高版本则在版本号旁显示红色圆点并可点击跳转 Release；后续每个版本须在 `bobvane/cf-oug` 发布对应 Release tag；版本从 `v0.1.0` 开始，逢 9 进 1 位（`0.1.9 → 0.2.0`，`0.9.9 → 1.0.0`）。
+- `GET /admin`：浏览器原生 Basic Auth；展示仓库列表、添加表单、删除按钮与当前限制配置（配置值与 KV 白名单数量，不展示无全局意义的 isolate 内存计数）；POST 写操作同时校验同源（`Origin` / `Sec-Fetch-Site`）。页面采用奶白鸡蛋壳配色的双栏工作台（左栏添加/白名单/当前限制配置，右栏 AI Agent 接入提示词；窄屏自动单栏），整体居中；标题显示当前版本 `v<APP_VERSION>`，每次打开页面读取原仓库 `releases/latest`（60 秒短缓存），若有更高版本则在版本号旁显示红色圆点并可点击跳转 Release；后续每个版本须在 `bobvane/cf-oug` 发布对应 Release tag；版本从 `v0.1.0` 开始，逢 9 进 1 位（`0.1.9 → 0.2.0`，`0.9.9 → 1.0.0`）。
   - `POST /admin/repos`：添加仓库（表单或 JSON）。
   - `POST /admin/repos/delete`：删除仓库（表单或 JSON）。
   - `GET /admin/repos`：JSON 列出当前白名单。

@@ -41,50 +41,73 @@ function page({ repos, error, message, cfg, version, origin }) {
   const dot = v.updateAvailable
     ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="原仓库有新版本 v${esc(v.latest)}，点击查看 Release">●</a>`
     : '';
-  const list = (repos || []).map(r => `<li><code>https://github.com/${esc(r)}</code>
+  const list = (repos || []).map(r => `<li class="repo-item"><code>https://github.com/${esc(r)}</code>
     <form method="post" action="/admin/repos/delete" class="inline">
       <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">删除</button>
-    </form></li>`).join('') || '<li class="m">暂无允许加速的仓库</li>';
+    </form></li>`).join('') || '<li class="empty">暂无允许加速的仓库 · 在上方添加 <code>https://github.com/owner/repo</code></li>';
   const promptText = agentPrompt(origin, (repos || [])[0] || 'owner/repo');
-  const notice = error ? `<p class="err">错误：${esc(error)}</p>`
-    : message ? `<p class="ok">${esc(message)}</p>` : '';
+  const notice = error ? `<div class="notice err">错误：${esc(error)}</div>`
+    : message ? `<div class="notice ok">${esc(message)}</div>` : '';
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF-OUG 管理面板</title><style>
-*{box-sizing:border-box}body{font:14px/1.6 system-ui;background:#F4EFE6;color:#2E2A24;padding:24px;max-width:820px;margin:0 auto;text-align:center}
-h1{font-size:20px;color:#3B3126}section{background:#FFFDF8;border:1px solid #DED5C3;border-radius:8px;padding:16px;margin:16px auto;text-align:center}
-input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #C9BEA8;background:#FFFDF8;color:#2E2A24}
-button{cursor:pointer;background:#9C5A36;border-color:#9C5A36;color:#FFFDF8}button:hover{background:#7E4526}
-button.del{background:#F7E4DF;border-color:#D9A89E;color:#8F3528}button.del:hover{background:#EED2CA}
-form{margin:8px auto;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
-form.inline{display:inline-flex;margin:0}
-ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
-.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}.hint{font-size:13px;margin:10px auto 0}
-pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
-section.left,pre.left{text-align:left}
-code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
-.ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
-.dot:hover{color:#A31818}
+:root{--bg:#f5f4ed;--surface:#faf9f5;--surface-2:#f0eee6;--ink:#141413;--muted:#5e5d59;--subtle:#87867f;--border:#e8e6dc;--border-soft:#f0eee6;--accent:#c96442;--accent-hover:#b25637;--danger:#b53333;--success:#3b6b4a;--ring:#d1cfc5;--focus:#3898ec}
+*{box-sizing:border-box}html,body{margin:0}
+body{font:400 14px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif;background:var(--bg);color:var(--ink);padding:30px 18px 64px}
+button,input{font:inherit}button{cursor:pointer}:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.wrap{max-width:1040px;margin:0 auto}
+.top{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:10px;padding-bottom:16px;border-bottom:1px solid var(--border);margin-bottom:20px}
+.title{font:500 26px/1.2 Georgia,serif;letter-spacing:-.01em}
+.ver{font:500 13px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--subtle);margin-left:8px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#d32f2f;margin-left:7px;vertical-align:middle;box-shadow:0 0 0 3px rgba(211,47,47,.14);text-decoration:none;font-size:0}
+.dot:hover{background:#a31818}
+.meta{font-size:12.5px;color:var(--subtle)}
+.notice{padding:10px 16px;border-radius:10px;font-size:14px;font-weight:500;border:1px solid transparent;margin-bottom:18px;text-align:center}
+.notice.ok{background:#eef5ef;border-color:#cfe3d3;color:var(--success)}
+.notice.err{background:#faf0ee;border-color:#ebd0ca;color:var(--danger)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}
+.col{display:flex;flex-direction:column;gap:18px}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:20px 22px;box-shadow:rgba(0,0,0,.05) 0 4px 24px}
+.panel.plain{background:transparent;border:0;box-shadow:none;padding:0}
+.label{font:500 11px/1 system-ui,sans-serif;letter-spacing:.1em;text-transform:uppercase;color:var(--subtle);margin-bottom:8px}
+h2{font:500 18px/1.3 Georgia,serif;margin:0 0 12px}
+.add-row{display:flex;flex-direction:column;gap:8px}
+input{padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--ink);font-size:14px;min-height:44px;width:100%}
+input::placeholder{color:var(--subtle)}
+input:focus{outline:none;border-color:var(--focus);box-shadow:0 0 0 3px rgba(56,152,236,.14)}
+.btn{padding:10px 18px;border-radius:10px;border:1px solid var(--accent);background:var(--accent);color:#faf9f5;font-weight:500;font-size:14px;min-height:44px;box-shadow:0 0 0 1px var(--accent)}
+.btn:hover{background:var(--accent-hover)}
+.btn.secondary{background:var(--surface-2);color:var(--ink);border-color:var(--ring);box-shadow:0 0 0 1px var(--ring)}
+.btn.del{background:transparent;color:var(--muted);border-color:var(--ring);box-shadow:none;padding:6px 12px;min-height:32px;font-size:12.5px;width:auto;flex:none}
+.btn.del:hover{color:var(--danger);border-color:#e4b7b0}
+.hint{margin:11px 0 0;color:var(--muted);font-size:13px;line-height:1.65}
+code{font:400 12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface-2);color:var(--ink);padding:2px 6px;border-radius:5px;word-break:break-all}
+.repo-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.repo-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border-soft);border-radius:9px;background:var(--bg)}
+.empty{padding:18px;color:var(--subtle);font-size:14px;border:1px dashed var(--ring);border-radius:10px}
+.prompt-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
+.prompt-head .btn{width:auto;flex:none;white-space:nowrap}
+pre{margin:0;padding:14px 16px;border-radius:10px;background:var(--surface-2);color:var(--ink);font:400 12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;text-align:left;max-height:280px;overflow:auto;border:1px solid var(--border-soft)}
+.cfg{display:flex;flex-wrap:wrap;gap:6px 14px;font:400 12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}
+.cfg b{font-weight:500;color:var(--ink)}
+@media(max-width:800px){.cols{grid-template-columns:1fr}}
 </style><body>
-<h1>CF-OUG 管理面板 <span class="ver">v${esc(v.current)}${dot}</span></h1>
+<div class="wrap">
+<div class="top"><div class="title">CF-OUG 管理面板<span class="ver">v${esc(v.current)}</span>${dot}</div><div class="meta">${esc(origin || '')}/admin · 原生 Basic Auth</div></div>
 ${notice}
-<section><h2>添加 GitHub 仓库</h2>
-<form method="post" action="/admin/repos">
-  <input name="repo" size="52" placeholder="https://github.com/owner/repo" required>
-  <button type="submit">添加</button>
+<div class="cols"><div class="col">
+<div class="panel"><div class="label">操作 · 01</div><h2>添加 GitHub 仓库</h2>
+<form method="post" action="/admin/repos" class="add-row">
+  <input name="repo" placeholder="https://github.com/owner/repo" required>
+  <button type="submit" class="btn">添加</button>
 </form>
-<p class="m hint">此处只填仓库地址，例如 <code>https://github.com/bobvane/hongguo-tv</code>；不要填具体版本或 APK 文件名。填一次后该仓库全部 Release / Raw / Codeload / 只读 Git 均允许加速，后续新版本无需再修改。</p></section>
-<section><h2>允许加速的仓库（${(repos || []).length}）</h2><ul>${list}</ul></section>
-<section class="left"><h2>AI Agent 接入提示词</h2>
-<p class="m hint">把下面整段复制给 AI Agent（Claude Code / Codex 等），即可让它把项目的 GitHub 下载改成 CF-OUG 加速地址；已自动代入当前域名与白名单仓库。</p>
-<button type="button" id="copy-btn" onclick="copyPrompt()">复制提示词</button>
-<pre id="agent-prompt" class="left">${esc(promptText)}</pre>
-</section>
-<section class="left"><h2>当前限制配置</h2><pre class="left">${esc([
-  `单 IP 每分钟：${cfg.ratePerMin} 次`,
-  `单 IP 每小时：${cfg.ratePerHour} 次`,
-  `每日字节预算：${formatBytes(cfg.dailyByteBudget)}`,
-  `白名单仓库数量：${(repos || []).length} 个`,
-].join('\n'))}</pre></section>
+<p class="hint">此处只填仓库地址，例如 <code>https://github.com/bobvane/hongguo-tv</code>；不要填具体版本或 APK 文件名。填一次后该仓库全部 Release / Raw / Codeload / 只读 Git 均允许加速，后续新版本无需再修改。</p></div>
+<div class="panel"><div class="label">白名单 · 02</div><h2>允许加速的仓库（${(repos || []).length}）</h2><ul class="repo-list">${list}</ul></div>
+<div class="panel plain"><div class="label">配置 · 03</div><div class="cfg">单 IP 每分钟 <b>${cfg.ratePerMin} 次</b> · 单 IP 每小时 <b>${cfg.ratePerHour} 次</b> · 每日字节预算 <b>${esc(formatBytes(cfg.dailyByteBudget))}</b> · 白名单仓库 <b>${(repos || []).length} 个</b></div></div>
+</div><div class="col">
+<div class="panel"><div class="prompt-head"><div><div class="label">给开发者 / Agent</div><h2>AI Agent 接入提示词</h2></div><button type="button" id="copy-btn" class="btn secondary" onclick="copyPrompt()">复制提示词</button></div>
+<p class="hint" style="margin:0 0 12px">已自动代入当前域名与白名单仓库。</p>
+<pre id="agent-prompt">${esc(promptText)}</pre></div>
+</div></div></div>
 <script>
 function copyPrompt(){
   var t=document.getElementById('agent-prompt').textContent;
