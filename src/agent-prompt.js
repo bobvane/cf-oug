@@ -24,8 +24,13 @@ export function agentPrompt(base, exampleRepo = 'owner/repo') {
 【短期令牌（15 分钟，程序自动申请/缓存/续期）】
 - 申请：POST ${b}/v1/auth/token
   Content-Type: application/json
-  Body: {"scope":"repo:${exampleRepo}"}   // 推荐，一个令牌覆盖该仓库全部下载
-  （也可最小权限：{"scope":"asset:owner/repo/<原始tag>/<asset>"}）
+- 下载 Release 附件（APK）必须用与该资产精确匹配的 asset 范围令牌：
+  Body: {"scope":"asset:${exampleRepo}/v0.9.7/<asset文件名>"}
+  （scope 中的 tag 用原始版本号，如 v0.9.7，不要编码；文件名必须与实际下载的一致）
+- Raw / Codeload / 只读 Git 使用 repo 范围令牌：
+  Body: {"scope":"repo:${exampleRepo}"}
+- 注意：repo 范围令牌不能用于 Release 附件下载（会返回 403 AUTH_INVALID_SCOPE），这是最小权限设计；
+  请按目标类型申请对应范围，不要假定一个令牌覆盖所有下载。
 - 返回：{"token":"...","expires_in":900,"scope":"..."}
 - 所有下载请求头带：Authorization: Bearer <token>
 - 令牌 scope 中用原始 tag（如 v0.9.7），URL 路径中用编码后的 b64u(tag)（如 djAuOS43），不要混淆。
@@ -45,7 +50,7 @@ export function agentPrompt(base, exampleRepo = 'owner/repo') {
 - 下载完成后仍按项目原有逻辑校验 SHA-256 / 签名，不要因走网关而跳过。
 
 【实现要求与验收】
-1. 实现 b64u() 与 TokenManager，修改项目中的 GitHub 下载 URL 拼接逻辑。
+1. 实现 b64u() 与 TokenManager（按目标类型申请 asset: 或 repo: 范围令牌），修改项目中的 GitHub 下载 URL 拼接逻辑。
 2. 报告修改了哪些文件、b64u 与令牌实现位置。
 3. 验证：申请令牌 → 带 Bearer 请求 ${b}/gh/${exampleRepo}/releases/download/djAuOS43/<asset文件名> → 带 Range 返回 206 → 校验 SHA-256。`;
 }

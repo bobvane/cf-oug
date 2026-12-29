@@ -136,7 +136,7 @@ curl -s -X POST https://<你的地址>/v1/auth/token \
 
 ## 8. 客户端如何下载
 
-1. 先申请资产范围令牌：`{"scope":"asset:owner/repo/<base64url(tag)>/<asset>"}`（注意 `scope` 中的 `tag` 需用 base64url 编码，与 `downloadUrl` 一致）。
+1. 先申请资产范围令牌：`{"scope":"asset:owner/repo/<原始tag>/<asset>"}`（注意 `scope` 中的 `tag` 用**原始版本号**，例如 `v0.9.7`，不编码；只有下载地址路径中的 `{b64u(tag)}` 才用 base64url 编码，如 `djAuOS43`）。Raw / Codeload / 只读 Git 则申请 `{"scope":"repo:owner/repo"}`。
 2. 带 `Authorization: Bearer <token>` 请求：
    `/gh/{owner}/{repo}/releases/download/{b64u(tag)}/{asset}`
 3. 支持 `Range: bytes=0-99` 断点续传（206/416）；Codeload ZIP/TAR.GZ 不支持 Range。
@@ -145,7 +145,7 @@ curl -s -X POST https://<你的地址>/v1/auth/token \
 
 ## 9. 日常维护、一致性与常见问题
 
-- **查看版本与升级提示**：管理页标题显示当前版本（如 `v0.1.5`），每次打开页面会读取原仓库 `https://github.com/bobvane/cf-oug/releases/latest`（60 秒短缓存）；若原仓库发布了更高的 Release tag，版本号旁会出现**红点**，点击可跳转到对应 Release。项目后续每个版本须在原仓库发布对应 Release；Fork 用户如需检查自己的仓库，可设置 Variable `VERSION_REPO`。
+- **查看版本与升级提示**：管理页标题显示当前版本（如 `v0.1.6`），每次打开页面会读取原仓库 `https://github.com/bobvane/cf-oug/releases/latest`（60 秒短缓存）；若原仓库发布了更高的 Release tag，版本号旁会出现**红点**，点击可跳转到对应 Release。项目后续每个版本须在原仓库发布对应 Release；Fork 用户如需检查自己的仓库，可设置 Variable `VERSION_REPO`。
 - **增删仓库**：只需打开 `/admin` 页面操作，无需进入 Cloudflare 修改 Variables。
 - **改管理员密码**：重新执行第 4 步的一行命令生成哈希，更新 Secret `ADMIN_PASSWORD_HASH`。
 - **改登录用户名**：在 Worker Variable 中设置 `ADMIN_USERNAME`（例如 `bobvane`），保存部署后登录弹窗必须使用该用户名；不设置则默认为 `admin`。
