@@ -208,10 +208,12 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     assert.ok(html.includes('https://github.com/bobvane/hongguo-tv'));
     assert.ok(html.includes('action="/admin/repos"'));
     assert.ok(html.includes('--bg:#f5f4ed'), '奶白鸡蛋壳底色');
-    assert.ok(html.includes('v0.1.8'));
+    assert.ok(html.includes('v0.1.9'));
     assert.ok(html.includes('此处只填仓库地址'));
     assert.ok(html.includes('AI Agent 接入提示词'));
     assert.ok(html.includes('复制提示词'));
+    assert.ok(html.indexOf('添加 GitHub 仓库') < html.indexOf('AI Agent 接入提示词'));
+    assert.ok(html.indexOf('AI Agent 接入提示词') < html.indexOf('允许加速的仓库'));
     assert.ok(html.includes('请把本项目的 GitHub 更新与下载接入 CF-OUG 加速网关'));
     assert.ok(html.includes('BASE = http://localhost'));
     assert.ok(html.includes('repo 范围令牌不能用于 Release 附件下载'));
@@ -220,7 +222,7 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     assert.ok(html.includes('单 IP 每小时 <b>1200 次</b>'));
     assert.ok(html.includes('每日字节预算'));
     assert.ok(html.includes('白名单仓库 <b>1 个</b>'));
-    assert.ok(html.includes('class="cols"') && html.includes('操作 · 01') && html.includes('配置 · 03'));
+    assert.ok(html.includes('class="cols"') && html.includes('白名单') && html.includes('配置'));
     assert.ok(!html.includes('今日下载') && !html.includes('跟踪频率计数的 IP 条目数') && !html.includes('运行状态'));
     assert.ok(html.includes('.cols{display:grid;grid-template-columns:1fr 1fr'));
     assert.ok(!html.includes('加速地址使用提示'));
@@ -268,7 +270,7 @@ test('管理页版本读取原仓库 Releases：有新版本显示红点，居�
     const h = await w.fetch('/admin', { headers: ADMIN_HEADER });
     assert.equal(h.status, 200);
     const html = await h.text();
-    assert.ok(html.includes('v0.1.8'), '显示应用版本而非 vv1');
+    assert.ok(html.includes('v0.1.9'), '显示应用版本而非 vv1');
     assert.ok(html.includes('class="dot"'), '有更高 Release 时显示红点');
     assert.ok(html.includes('text-align:center'), '整体居中');
     assert.ok(!html.includes('登录方式：'), '移除登录说明');

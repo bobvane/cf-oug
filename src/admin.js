@@ -81,7 +81,7 @@ input:focus{outline:none;border-color:var(--focus);box-shadow:0 0 0 3px rgba(56,
 .btn.del:hover{color:var(--danger);border-color:#e4b7b0}
 .hint{margin:11px 0 0;color:var(--muted);font-size:13px;line-height:1.65}
 code{font:400 12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface-2);color:var(--ink);padding:2px 6px;border-radius:5px;word-break:break-all}
-.repo-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.repo-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;max-height:520px;overflow:auto}
 .repo-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border-soft);border-radius:9px;background:var(--bg)}
 .empty{padding:18px;color:var(--subtle);font-size:14px;border:1px dashed var(--ring);border-radius:10px}
 .prompt-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
@@ -95,18 +95,18 @@ pre{margin:0;padding:14px 16px;border-radius:10px;background:var(--surface-2);co
 <div class="top"><div class="title">CF-OUG 管理面板<span class="ver">v${esc(v.current)}</span>${dot}</div><div class="meta">${esc(origin || '')}/admin · 原生 Basic Auth</div></div>
 ${notice}
 <div class="cols"><div class="col">
-<div class="panel"><div class="label">操作 · 01</div><h2>添加 GitHub 仓库</h2>
+<div class="panel"><div class="label">操作</div><h2>添加 GitHub 仓库</h2>
 <form method="post" action="/admin/repos" class="add-row">
   <input name="repo" placeholder="https://github.com/owner/repo" required>
   <button type="submit" class="btn">添加</button>
 </form>
 <p class="hint">此处只填仓库地址，例如 <code>https://github.com/bobvane/hongguo-tv</code>；不要填具体版本或 APK 文件名。填一次后该仓库全部 Release / Raw / Codeload / 只读 Git 均允许加速，后续新版本无需再修改。</p></div>
-<div class="panel"><div class="label">白名单 · 02</div><h2>允许加速的仓库（${(repos || []).length}）</h2><ul class="repo-list">${list}</ul></div>
-<div class="panel plain"><div class="label">配置 · 03</div><div class="cfg">单 IP 每分钟 <b>${cfg.ratePerMin} 次</b> · 单 IP 每小时 <b>${cfg.ratePerHour} 次</b> · 每日字节预算 <b>${esc(formatBytes(cfg.dailyByteBudget))}</b> · 白名单仓库 <b>${(repos || []).length} 个</b></div></div>
-</div><div class="col">
 <div class="panel"><div class="prompt-head"><div><div class="label">给开发者 / Agent</div><h2>AI Agent 接入提示词</h2></div><button type="button" id="copy-btn" class="btn secondary" onclick="copyPrompt()">复制提示词</button></div>
 <p class="hint" style="margin:0 0 12px">已自动代入当前域名与白名单仓库。</p>
 <pre id="agent-prompt">${esc(promptText)}</pre></div>
+<div class="panel plain"><div class="label">配置</div><div class="cfg">单 IP 每分钟 <b>${cfg.ratePerMin} 次</b> · 单 IP 每小时 <b>${cfg.ratePerHour} 次</b> · 每日字节预算 <b>${esc(formatBytes(cfg.dailyByteBudget))}</b> · 白名单仓库 <b>${(repos || []).length} 个</b></div></div>
+</div><div class="col">
+<div class="panel"><div class="label">白名单</div><h2>允许加速的仓库（${(repos || []).length}）</h2><ul class="repo-list">${list}</ul></div>
 </div></div></div>
 <script>
 function copyPrompt(){

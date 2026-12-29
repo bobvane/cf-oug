@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "0.1.8";
+var APP_VERSION = "0.1.9";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -513,7 +513,7 @@ input:focus{outline:none;border-color:var(--focus);box-shadow:0 0 0 3px rgba(56,
 .btn.del:hover{color:var(--danger);border-color:#e4b7b0}
 .hint{margin:11px 0 0;color:var(--muted);font-size:13px;line-height:1.65}
 code{font:400 12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface-2);color:var(--ink);padding:2px 6px;border-radius:5px;word-break:break-all}
-.repo-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.repo-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;max-height:520px;overflow:auto}
 .repo-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border-soft);border-radius:9px;background:var(--bg)}
 .empty{padding:18px;color:var(--subtle);font-size:14px;border:1px dashed var(--ring);border-radius:10px}
 .prompt-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
@@ -527,18 +527,18 @@ pre{margin:0;padding:14px 16px;border-radius:10px;background:var(--surface-2);co
 <div class="top"><div class="title">CF-OUG \u7BA1\u7406\u9762\u677F<span class="ver">v${esc(v.current)}</span>${dot}</div><div class="meta">${esc(origin || "")}/admin \xB7 \u539F\u751F Basic Auth</div></div>
 ${notice}
 <div class="cols"><div class="col">
-<div class="panel"><div class="label">\u64CD\u4F5C \xB7 01</div><h2>\u6DFB\u52A0 GitHub \u4ED3\u5E93</h2>
+<div class="panel"><div class="label">\u64CD\u4F5C</div><h2>\u6DFB\u52A0 GitHub \u4ED3\u5E93</h2>
 <form method="post" action="/admin/repos" class="add-row">
   <input name="repo" placeholder="https://github.com/owner/repo" required>
   <button type="submit" class="btn">\u6DFB\u52A0</button>
 </form>
 <p class="hint">\u6B64\u5904\u53EA\u586B\u4ED3\u5E93\u5730\u5740\uFF0C\u4F8B\u5982 <code>https://github.com/bobvane/hongguo-tv</code>\uFF1B\u4E0D\u8981\u586B\u5177\u4F53\u7248\u672C\u6216 APK \u6587\u4EF6\u540D\u3002\u586B\u4E00\u6B21\u540E\u8BE5\u4ED3\u5E93\u5168\u90E8 Release / Raw / Codeload / \u53EA\u8BFB Git \u5747\u5141\u8BB8\u52A0\u901F\uFF0C\u540E\u7EED\u65B0\u7248\u672C\u65E0\u9700\u518D\u4FEE\u6539\u3002</p></div>
-<div class="panel"><div class="label">\u767D\u540D\u5355 \xB7 02</div><h2>\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93\uFF08${(repos || []).length}\uFF09</h2><ul class="repo-list">${list}</ul></div>
-<div class="panel plain"><div class="label">\u914D\u7F6E \xB7 03</div><div class="cfg">\u5355 IP \u6BCF\u5206\u949F <b>${cfg.ratePerMin} \u6B21</b> \xB7 \u5355 IP \u6BCF\u5C0F\u65F6 <b>${cfg.ratePerHour} \u6B21</b> \xB7 \u6BCF\u65E5\u5B57\u8282\u9884\u7B97 <b>${esc(formatBytes(cfg.dailyByteBudget))}</b> \xB7 \u767D\u540D\u5355\u4ED3\u5E93 <b>${(repos || []).length} \u4E2A</b></div></div>
-</div><div class="col">
 <div class="panel"><div class="prompt-head"><div><div class="label">\u7ED9\u5F00\u53D1\u8005 / Agent</div><h2>AI Agent \u63A5\u5165\u63D0\u793A\u8BCD</h2></div><button type="button" id="copy-btn" class="btn secondary" onclick="copyPrompt()">\u590D\u5236\u63D0\u793A\u8BCD</button></div>
 <p class="hint" style="margin:0 0 12px">\u5DF2\u81EA\u52A8\u4EE3\u5165\u5F53\u524D\u57DF\u540D\u4E0E\u767D\u540D\u5355\u4ED3\u5E93\u3002</p>
 <pre id="agent-prompt">${esc(promptText)}</pre></div>
+<div class="panel plain"><div class="label">\u914D\u7F6E</div><div class="cfg">\u5355 IP \u6BCF\u5206\u949F <b>${cfg.ratePerMin} \u6B21</b> \xB7 \u5355 IP \u6BCF\u5C0F\u65F6 <b>${cfg.ratePerHour} \u6B21</b> \xB7 \u6BCF\u65E5\u5B57\u8282\u9884\u7B97 <b>${esc(formatBytes(cfg.dailyByteBudget))}</b> \xB7 \u767D\u540D\u5355\u4ED3\u5E93 <b>${(repos || []).length} \u4E2A</b></div></div>
+</div><div class="col">
+<div class="panel"><div class="label">\u767D\u540D\u5355</div><h2>\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93\uFF08${(repos || []).length}\uFF09</h2><ul class="repo-list">${list}</ul></div>
 </div></div></div>
 <script>
 function copyPrompt(){
