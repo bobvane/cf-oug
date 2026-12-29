@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "2.1.1";
+var APP_VERSION = "0.1.0";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",

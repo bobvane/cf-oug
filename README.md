@@ -46,6 +46,10 @@ CF-OUG 是一个跑在 **Cloudflare Workers** 上的个人 GitHub 下载加速�
 
 `b64u(tag)` 是 UTF-8 base64url 编码（无填充），例如 `v1.0.0` → `djEuMC4w`。
 
+## 版本规则
+
+从 `v0.1.0` 开始，**逢 9 进 1 位**（`0.1.0 → 0.1.1 → … → 0.1.9 → 0.2.0 → … → 0.9.9 → 1.0.0`）。每次发布都在原仓库 `bobvane/cf-oug` 创建对应 Release tag，并同步更新 `src/config.js` 的 `APP_VERSION`、`package.json` 与 `dist/worker.js`；管理页面据此显示版本与升级红点。
+
 ## 诚实边界
 
 - KV 只保存仓库白名单，不承担精确计量或事务；KV 读取失败时下载默认拒绝，不放宽权限。

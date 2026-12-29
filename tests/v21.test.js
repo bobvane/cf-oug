@@ -6,6 +6,7 @@ import { MockAgent } from 'undici';
 import { readFileSync } from 'node:fs';
 import { b64u } from '../src/auth.js';
 import { createRepoStore, REPO_KV_KEY } from '../src/repos.js';
+import { versionCompare } from '../src/version.js';
 
 const enc = new TextEncoder();
 
@@ -207,7 +208,7 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     assert.ok(html.includes('https://github.com/bobvane/hongguo-tv'));
     assert.ok(html.includes('action="/admin/repos"'));
     assert.ok(html.includes('background:#F4EFE6'), '奶白鸡蛋壳底色');
-    assert.ok(html.includes('v2.1.1'));
+    assert.ok(html.includes('v0.1.0'));
 
     const list = await w.fetch('/admin/repos', { headers: ADMIN_HEADER });
     assert.deepEqual(await list.json(), { repos: ['bobvane/hongguo-tv'] });
@@ -231,6 +232,14 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
   await assert.rejects(() => okStore.add('https://github.com/bobvane/cf-oug'), /KV 写入失败/);
 });
 
+test('版本从 v0.1.0 开始，逢 9 进 1 位', () => {
+  assert.equal(versionCompare('0.1.1', '0.1.0'), 1);
+  assert.equal(versionCompare('0.1.9', '0.2.0'), -1);
+  assert.equal(versionCompare('0.2.0', '0.1.9'), 1);
+  assert.equal(versionCompare('0.9.9', '1.0.0'), -1);
+  assert.equal(versionCompare('0.1.0', '0.1.0'), 0);
+});
+
 test('管理页版本读取原仓库 Releases：有新版本显示红点，居中且无登录说明', async () => {
   const agent = new MockAgent();
   agent.disableNetConnect();
@@ -242,7 +251,7 @@ test('管理页版本读取原仓库 Releases：有新版本显示红点，居�
     const h = await w.fetch('/admin', { headers: ADMIN_HEADER });
     assert.equal(h.status, 200);
     const html = await h.text();
-    assert.ok(html.includes('v2.1.1'), '显示应用版本而非 vv1');
+    assert.ok(html.includes('v0.1.0'), '显示应用版本而非 vv1');
     assert.ok(html.includes('class="dot"'), '有更高 Release 时显示红点');
     assert.ok(html.includes('text-align:center'), '整体居中');
     assert.ok(!html.includes('登录方式：'), '移除登录说明');

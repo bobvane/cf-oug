@@ -1,7 +1,7 @@
 // 全部配置来自 Cloudflare Worker Variables / Secrets；仓库白名单单独在 KV（REPO_KV）
 
 export const PROTOCOL_VERSION = 'v1';
-export const APP_VERSION = '2.1.1';
+export const APP_VERSION = '0.1.0';
 export const VERSION_REPO = 'bobvane/cf-oug';
 
 // 严格主机白名单，禁止通配符
