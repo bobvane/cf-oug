@@ -208,7 +208,7 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     assert.ok(html.includes('https://github.com/bobvane/hongguo-tv'));
     assert.ok(html.includes('action="/admin/repos"'));
     assert.ok(html.includes('background:#F4EFE6'), '奶白鸡蛋壳底色');
-    assert.ok(html.includes('v0.1.6'));
+    assert.ok(html.includes('v0.1.7'));
     assert.ok(html.includes('此处只填仓库地址'));
     assert.ok(html.includes('AI Agent 接入提示词'));
     assert.ok(html.includes('复制提示词'));
@@ -219,9 +219,9 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     assert.ok(html.includes('单 IP 每分钟：120 次'));
     assert.ok(html.includes('单 IP 每小时：1200 次'));
     assert.ok(html.includes('每日字节预算：'));
-    assert.ok(html.includes('今日下载字节：'));
-    assert.ok(html.includes('今日下载次数：'));
-    assert.ok(html.includes('跟踪频率计数的 IP 条目数：'));
+    assert.ok(html.includes('当前限制配置'));
+    assert.ok(html.includes('白名单仓库数量：1 个'));
+    assert.ok(!html.includes('今日下载') && !html.includes('跟踪频率计数的 IP 条目数') && !html.includes('运行状态'));
     assert.ok(html.includes('section.left,pre.left{text-align:left}'));
     assert.ok(!html.includes('加速地址使用提示'));
     assert.ok(html.includes('POST http://localhost/v1/auth/token'));
@@ -268,7 +268,7 @@ test('管理页版本读取原仓库 Releases：有新版本显示红点，居�
     const h = await w.fetch('/admin', { headers: ADMIN_HEADER });
     assert.equal(h.status, 200);
     const html = await h.text();
-    assert.ok(html.includes('v0.1.6'), '显示应用版本而非 vv1');
+    assert.ok(html.includes('v0.1.7'), '显示应用版本而非 vv1');
     assert.ok(html.includes('class="dot"'), '有更高 Release 时显示红点');
     assert.ok(html.includes('text-align:center'), '整体居中');
     assert.ok(!html.includes('登录方式：'), '移除登录说明');

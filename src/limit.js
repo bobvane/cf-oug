@@ -10,7 +10,6 @@ export function createLimiter() {
   const counters = new Map(); // key -> { count, resetAt }
   let bytesDay = utcDay(Math.floor(Date.now() / 1000));
   let bytesUsed = 0;
-  let downloads = 0;
 
   function hit(key, max, windowSec, nowSec) {
     const cur = counters.get(key);
@@ -41,17 +40,11 @@ export function createLimiter() {
     },
     reserveBytes(size, cfg, nowSec) {
       const day = utcDay(nowSec);
-      if (day !== bytesDay) { bytesDay = day; bytesUsed = 0; downloads = 0; }
+      if (day !== bytesDay) { bytesDay = day; bytesUsed = 0; }
       if (bytesUsed + size > cfg.dailyByteBudget) {
         throw fail('QUOTA_EXHAUSTED', 429, 'Daily byte budget exceeded (approximate, per isolate)');
       }
       bytesUsed += size;
-      downloads++;
-    },
-    stats(nowSec) {
-      const day = utcDay(nowSec);
-      if (day !== bytesDay) { bytesDay = day; bytesUsed = 0; downloads = 0; }
-      return { day, bytesUsed, downloads, trackedIps: counters.size };
     },
   };
 }

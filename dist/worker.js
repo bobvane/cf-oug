@@ -1,6 +1,6 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
-var APP_VERSION = "0.1.6";
+var APP_VERSION = "0.1.7";
 var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -206,7 +206,6 @@ function createLimiter() {
   const counters = /* @__PURE__ */ new Map();
   let bytesDay = utcDay(Math.floor(Date.now() / 1e3));
   let bytesUsed = 0;
-  let downloads = 0;
   function hit(key, max, windowSec, nowSec) {
     const cur = counters.get(key);
     if (!cur || cur.resetAt <= nowSec) {
@@ -237,22 +236,11 @@ function createLimiter() {
       if (day !== bytesDay) {
         bytesDay = day;
         bytesUsed = 0;
-        downloads = 0;
       }
       if (bytesUsed + size > cfg.dailyByteBudget) {
         throw fail("QUOTA_EXHAUSTED", 429, "Daily byte budget exceeded (approximate, per isolate)");
       }
       bytesUsed += size;
-      downloads++;
-    },
-    stats(nowSec) {
-      const day = utcDay(nowSec);
-      if (day !== bytesDay) {
-        bytesDay = day;
-        bytesUsed = 0;
-        downloads = 0;
-      }
-      return { day, bytesUsed, downloads, trackedIps: counters.size };
     }
   };
 }
@@ -483,7 +471,7 @@ function formatBytes(n) {
   if (v >= 1024) return `${(v / 1024).toFixed(2)} KiB\uFF08${v} \u5B57\u8282\uFF09`;
   return `${v} \u5B57\u8282`;
 }
-function page({ repos, error, message, cfg, stats, version, origin }) {
+function page({ repos, error, message, cfg, version, origin }) {
   const v = version || { current: APP_VERSION, updateAvailable: false };
   const dot = v.updateAvailable ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="\u539F\u4ED3\u5E93\u6709\u65B0\u7248\u672C v${esc(v.latest)}\uFF0C\u70B9\u51FB\u67E5\u770B Release">\u25CF</a>` : "";
   const list = (repos || []).map((r) => `<li><code>https://github.com/${esc(r)}</code>
@@ -523,13 +511,11 @@ ${notice}
 <button type="button" id="copy-btn" onclick="copyPrompt()">\u590D\u5236\u63D0\u793A\u8BCD</button>
 <pre id="agent-prompt" class="left">${esc(promptText)}</pre>
 </section>
-<section class="left"><h2>\u8FD0\u884C\u72B6\u6001\uFF08\u8FD1\u4F3C\u503C\uFF09</h2><pre class="left">${esc([
+<section class="left"><h2>\u5F53\u524D\u9650\u5236\u914D\u7F6E</h2><pre class="left">${esc([
     `\u5355 IP \u6BCF\u5206\u949F\uFF1A${cfg.ratePerMin} \u6B21`,
     `\u5355 IP \u6BCF\u5C0F\u65F6\uFF1A${cfg.ratePerHour} \u6B21`,
     `\u6BCF\u65E5\u5B57\u8282\u9884\u7B97\uFF1A${formatBytes(cfg.dailyByteBudget)}`,
-    `\u4ECA\u65E5\u4E0B\u8F7D\u5B57\u8282\uFF1A${formatBytes(stats.bytesUsed)}`,
-    `\u4ECA\u65E5\u4E0B\u8F7D\u6B21\u6570\uFF1A${stats.downloads} \u6B21`,
-    `\u8DDF\u8E2A\u9891\u7387\u8BA1\u6570\u7684 IP \u6761\u76EE\u6570\uFF1A${stats.trackedIps} \u6761`
+    `\u767D\u540D\u5355\u4ED3\u5E93\u6570\u91CF\uFF1A${(repos || []).length} \u4E2A`
   ].join("\n"))}</pre></section>
 <script>
 function copyPrompt(){
@@ -568,9 +554,8 @@ function adminError(request, ctx, e) {
 }
 async function handleAdmin(request, env, cfg, store, path, url, nowSec, limiter2) {
   await requireAdmin(request, cfg);
-  const stats = limiter2.stats(nowSec);
   const version = await getVersionStatus(env);
-  const ctx = { cfg, stats, version, origin: new URL(request.url).origin };
+  const ctx = { cfg, version, origin: new URL(request.url).origin };
   if (path === "/admin/repos" && request.method === "GET") {
     return json({ repos: await store.list() });
   }

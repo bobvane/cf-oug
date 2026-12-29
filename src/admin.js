@@ -36,7 +36,7 @@ function formatBytes(n) {
   return `${v} 字节`;
 }
 
-function page({ repos, error, message, cfg, stats, version, origin }) {
+function page({ repos, error, message, cfg, version, origin }) {
   const v = version || { current: APP_VERSION, updateAvailable: false };
   const dot = v.updateAvailable
     ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="原仓库有新版本 v${esc(v.latest)}，点击查看 Release">●</a>`
@@ -79,13 +79,11 @@ ${notice}
 <button type="button" id="copy-btn" onclick="copyPrompt()">复制提示词</button>
 <pre id="agent-prompt" class="left">${esc(promptText)}</pre>
 </section>
-<section class="left"><h2>运行状态（近似值）</h2><pre class="left">${esc([
+<section class="left"><h2>当前限制配置</h2><pre class="left">${esc([
   `单 IP 每分钟：${cfg.ratePerMin} 次`,
   `单 IP 每小时：${cfg.ratePerHour} 次`,
   `每日字节预算：${formatBytes(cfg.dailyByteBudget)}`,
-  `今日下载字节：${formatBytes(stats.bytesUsed)}`,
-  `今日下载次数：${stats.downloads} 次`,
-  `跟踪频率计数的 IP 条目数：${stats.trackedIps} 条`,
+  `白名单仓库数量：${(repos || []).length} 个`,
 ].join('\n'))}</pre></section>
 <script>
 function copyPrompt(){
@@ -129,9 +127,8 @@ function adminError(request, ctx, e) {
 
 export async function handleAdmin(request, env, cfg, store, path, url, nowSec, limiter) {
   await requireAdmin(request, cfg);
-  const stats = limiter.stats(nowSec);
   const version = await getVersionStatus(env);
-  const ctx = { cfg, stats, version, origin: new URL(request.url).origin };
+  const ctx = { cfg, version, origin: new URL(request.url).origin };
 
   if (path === '/admin/repos' && request.method === 'GET') {
     return json({ repos: await store.list() });
