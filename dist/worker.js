@@ -1,5 +1,7 @@
 // src/config.js
 var PROTOCOL_VERSION = "v1";
+var APP_VERSION = "2.1.1";
+var VERSION_REPO = "bobvane/cf-oug";
 var UPSTREAM_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
   "codeload.github.com",
@@ -352,6 +354,53 @@ function createRepoStore(env) {
   };
 }
 
+// src/version.js
+var CACHE_TTL_MS = 6e4;
+var cache = null;
+function versionCompare(a, b) {
+  const pa = String(a).replace(/^v/, "").split(".").map((n) => Number(n) || 0);
+  const pb = String(b).replace(/^v/, "").split(".").map((n) => Number(n) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+async function getVersionStatus(env) {
+  const repo = String(env.VERSION_REPO || VERSION_REPO).trim() || VERSION_REPO;
+  const stale = cache && cache.repo === repo ? cache : null;
+  if (cache && cache.repo === repo && cache.expiresAt > Date.now()) {
+    return {
+      current: APP_VERSION,
+      latest: cache.tag,
+      url: cache.url,
+      updateAvailable: versionCompare(cache.tag, APP_VERSION) > 0
+    };
+  }
+  let latest = stale;
+  try {
+    const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      headers: { accept: "application/vnd.github+json", "user-agent": `CF-OUG/${APP_VERSION}` },
+      signal: AbortSignal.timeout(5e3)
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const tag = String(data?.tag_name || "").replace(/^v/, "");
+      if (/^\d+(\.\d+)*$/.test(tag)) {
+        latest = { repo, tag, url: String(data?.html_url || ""), expiresAt: Date.now() + CACHE_TTL_MS };
+        cache = latest;
+      }
+    }
+  } catch {
+  }
+  return {
+    current: APP_VERSION,
+    latest: latest?.tag || null,
+    url: latest?.url || "",
+    updateAvailable: !!latest && versionCompare(latest.tag, APP_VERSION) > 0
+  };
+}
+
 // src/admin.js
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -372,25 +421,31 @@ async function readRepoInput(request) {
   const fd = await request.formData();
   return String(fd.get("repo") || "");
 }
-function page({ repos, error, message, cfg, stats }) {
+function page({ repos, error, message, cfg, stats, version }) {
+  const v = version || { current: APP_VERSION, updateAvailable: false };
+  const dot = v.updateAvailable ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="\u539F\u4ED3\u5E93\u6709\u65B0\u7248\u672C v${esc(v.latest)}\uFF0C\u70B9\u51FB\u67E5\u770B Release">\u25CF</a>` : "";
   const list = (repos || []).map((r) => `<li><code>https://github.com/${esc(r)}</code>
-    <form method="post" action="/admin/repos/delete" style="display:inline">
+    <form method="post" action="/admin/repos/delete" class="inline">
       <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">\u5220\u9664</button>
     </form></li>`).join("") || '<li class="m">\u6682\u65E0\u5141\u8BB8\u52A0\u901F\u7684\u4ED3\u5E93</li>';
   const notice = error ? `<p class="err">\u9519\u8BEF\uFF1A${esc(error)}</p>` : message ? `<p class="ok">${esc(message)}</p>` : "";
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF-OUG \u7BA1\u7406\u9762\u677F</title><style>
-body{font:14px/1.6 system-ui;background:#F4EFE6;color:#2E2A24;padding:24px;max-width:820px}
-h1{font-size:20px;color:#3B3126}section{background:#FFFDF8;border:1px solid #DED5C3;border-radius:8px;padding:16px;margin-bottom:16px}
+*{box-sizing:border-box}body{font:14px/1.6 system-ui;background:#F4EFE6;color:#2E2A24;padding:24px;max-width:820px;margin:0 auto;text-align:center}
+h1{font-size:20px;color:#3B3126}section{background:#FFFDF8;border:1px solid #DED5C3;border-radius:8px;padding:16px;margin:16px auto;text-align:center}
 input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #C9BEA8;background:#FFFDF8;color:#2E2A24}
 button{cursor:pointer;background:#9C5A36;border-color:#9C5A36;color:#FFFDF8}button:hover{background:#7E4526}
 button.del{background:#F7E4DF;border-color:#D9A89E;color:#8F3528}button.del:hover{background:#EED2CA}
-li{margin:8px 0}.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
-pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px}
+form{margin:8px auto;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
+form.inline{display:inline-flex;margin:0}
+ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
+.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
+pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
 code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
+.ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
+.dot:hover{color:#A31818}
 </style><body>
-<h1>CF-OUG \u7BA1\u7406\u9762\u677F <span class="m">v${esc(PROTOCOL_VERSION)}</span></h1>
-<p class="m">\u767B\u5F55\u65B9\u5F0F\uFF1A\u6D4F\u89C8\u5668\u539F\u751F Basic Auth\uFF08\u7528\u6237\u540D\u7531 Worker Variable <code>ADMIN_USERNAME</code> \u6307\u5B9A\uFF0C\u9ED8\u8BA4 <code>admin</code>\uFF1B\u5BC6\u7801\u4E3A\u7BA1\u7406\u5458\u5BC6\u7801\uFF09\u3002\u65E0\u9700\u6570\u636E\u5E93\u6216 SQL\u3002</p>
+<h1>CF-OUG \u7BA1\u7406\u9762\u677F <span class="ver">v${esc(v.current)}${dot}</span></h1>
 ${notice}
 <section><h2>\u6DFB\u52A0 GitHub \u4ED3\u5E93</h2>
 <form method="post" action="/admin/repos">
@@ -409,7 +464,7 @@ function respond(request, body, status, message, error) {
     if (error) return json({ error: { code: "ADMIN_ERROR", message: error } }, status);
     return json({ ok: true, message }, 200);
   }
-  if (error) return new Response(page({ error, cfg: body.cfg, stats: body.stats }), {
+  if (error) return new Response(page({ ...body, error }), {
     status,
     headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
   });
@@ -431,7 +486,8 @@ function adminError(request, ctx, e) {
 async function handleAdmin(request, env, cfg, store, path, url, nowSec, limiter2) {
   await requireAdmin(request, cfg);
   const stats = limiter2.stats(nowSec);
-  const ctx = { cfg, stats };
+  const version = await getVersionStatus(env);
+  const ctx = { cfg, stats, version };
   if (path === "/admin/repos" && request.method === "GET") {
     return json({ repos: await store.list() });
   }

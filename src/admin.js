@@ -2,7 +2,8 @@
 
 import { json, fail } from './response.js';
 import { requireAdmin } from './auth.js';
-import { PROTOCOL_VERSION } from './config.js';
+import { APP_VERSION } from './config.js';
+import { getVersionStatus } from './version.js';
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -26,26 +27,34 @@ async function readRepoInput(request) {
   return String(fd.get('repo') || '');
 }
 
-function page({ repos, error, message, cfg, stats }) {
+function page({ repos, error, message, cfg, stats, version }) {
+  const v = version || { current: APP_VERSION, updateAvailable: false };
+  const dot = v.updateAvailable
+    ? `<a class="dot" href="${esc(v.url)}" target="_blank" rel="noopener" title="原仓库有新版本 v${esc(v.latest)}，点击查看 Release">●</a>`
+    : '';
   const list = (repos || []).map(r => `<li><code>https://github.com/${esc(r)}</code>
-    <form method="post" action="/admin/repos/delete" style="display:inline">
+    <form method="post" action="/admin/repos/delete" class="inline">
       <input type="hidden" name="repo" value="${esc(r)}"><button type="submit" class="del">删除</button>
     </form></li>`).join('') || '<li class="m">暂无允许加速的仓库</li>';
   const notice = error ? `<p class="err">错误：${esc(error)}</p>`
     : message ? `<p class="ok">${esc(message)}</p>` : '';
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF-OUG 管理面板</title><style>
-body{font:14px/1.6 system-ui;background:#F4EFE6;color:#2E2A24;padding:24px;max-width:820px}
-h1{font-size:20px;color:#3B3126}section{background:#FFFDF8;border:1px solid #DED5C3;border-radius:8px;padding:16px;margin-bottom:16px}
+*{box-sizing:border-box}body{font:14px/1.6 system-ui;background:#F4EFE6;color:#2E2A24;padding:24px;max-width:820px;margin:0 auto;text-align:center}
+h1{font-size:20px;color:#3B3126}section{background:#FFFDF8;border:1px solid #DED5C3;border-radius:8px;padding:16px;margin:16px auto;text-align:center}
 input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #C9BEA8;background:#FFFDF8;color:#2E2A24}
 button{cursor:pointer;background:#9C5A36;border-color:#9C5A36;color:#FFFDF8}button:hover{background:#7E4526}
 button.del{background:#F7E4DF;border-color:#D9A89E;color:#8F3528}button.del:hover{background:#EED2CA}
-li{margin:8px 0}.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
-pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px}
+form{margin:8px auto;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
+form.inline{display:inline-flex;margin:0}
+ul{list-style:none;padding:0;margin:0}li{margin:10px 0;display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap}
+.m{color:#7A7163}.err{color:#A3382B}.ok{color:#3B6E4C}
+pre{white-space:pre-wrap;background:#EBE3D4;color:#3A332A;padding:12px;border-radius:6px;text-align:center}
 code{background:#EBE3D4;color:#3A332A;padding:2px 5px;border-radius:4px}
+.ver{color:#7A7163;font-size:15px}.dot{color:#D32F2F;text-decoration:none;font-size:18px;vertical-align:middle;margin-left:4px}
+.dot:hover{color:#A31818}
 </style><body>
-<h1>CF-OUG 管理面板 <span class="m">v${esc(PROTOCOL_VERSION)}</span></h1>
-<p class="m">登录方式：浏览器原生 Basic Auth（用户名由 Worker Variable <code>ADMIN_USERNAME</code> 指定，默认 <code>admin</code>；密码为管理员密码）。无需数据库或 SQL。</p>
+<h1>CF-OUG 管理面板 <span class="ver">v${esc(v.current)}${dot}</span></h1>
 ${notice}
 <section><h2>添加 GitHub 仓库</h2>
 <form method="post" action="/admin/repos">
@@ -66,7 +75,7 @@ function respond(request, body, status, message, error) {
     if (error) return json({ error: { code: 'ADMIN_ERROR', message: error } }, status);
     return json({ ok: true, message }, 200);
   }
-  if (error) return new Response(page({ error, cfg: body.cfg, stats: body.stats }), {
+  if (error) return new Response(page({ ...body, error }), {
     status,
     headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
   });
@@ -91,7 +100,8 @@ function adminError(request, ctx, e) {
 export async function handleAdmin(request, env, cfg, store, path, url, nowSec, limiter) {
   await requireAdmin(request, cfg);
   const stats = limiter.stats(nowSec);
-  const ctx = { cfg, stats };
+  const version = await getVersionStatus(env);
+  const ctx = { cfg, stats, version };
 
   if (path === '/admin/repos' && request.method === 'GET') {
     return json({ repos: await store.list() });

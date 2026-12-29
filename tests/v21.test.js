@@ -206,9 +206,8 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     const html = await h.text();
     assert.ok(html.includes('https://github.com/bobvane/hongguo-tv'));
     assert.ok(html.includes('action="/admin/repos"'));
-    assert.ok(html.includes('浏览器原生 Basic Auth'));
     assert.ok(html.includes('background:#F4EFE6'), '奶白鸡蛋壳底色');
-    assert.ok(html.includes('ADMIN_USERNAME'));
+    assert.ok(html.includes('v2.1.1'));
 
     const list = await w.fetch('/admin/repos', { headers: ADMIN_HEADER });
     assert.deepEqual(await list.json(), { repos: ['bobvane/hongguo-tv'] });
@@ -230,6 +229,25 @@ test('Web 管理页面展示列表与表单，KV 读写失败明确报错且默�
     },
   });
   await assert.rejects(() => okStore.add('https://github.com/bobvane/cf-oug'), /KV 写入失败/);
+});
+
+test('管理页版本读取原仓库 Releases：有新版本显示红点，居中且无登录说明', async () => {
+  const agent = new MockAgent();
+  agent.disableNetConnect();
+  agent.get('https://api.github.com')
+    .intercept({ path: '/repos/bobvane/cf-oug/releases/latest', method: 'GET' })
+    .reply(200, { tag_name: 'v9.9.9', html_url: 'https://github.com/bobvane/cf-oug/releases/tag/v9.9.9' });
+  const w = await makeWorker(null, { __agent: agent });
+  try {
+    const h = await w.fetch('/admin', { headers: ADMIN_HEADER });
+    assert.equal(h.status, 200);
+    const html = await h.text();
+    assert.ok(html.includes('v2.1.1'), '显示应用版本而非 vv1');
+    assert.ok(html.includes('class="dot"'), '有更高 Release 时显示红点');
+    assert.ok(html.includes('text-align:center'), '整体居中');
+    assert.ok(!html.includes('登录方式：'), '移除登录说明');
+    assert.ok(!html.includes('vv1'));
+  } finally { await w.dispose(); }
 });
 
 test('管理员用户名校验：默认 admin，可通过 ADMIN_USERNAME 自定义', async () => {

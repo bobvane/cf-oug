@@ -37,6 +37,7 @@
 | `REPO_KV` | KV Binding | 是 | 绑定 KV Namespace，保存仓库白名单 |
 | `TOKEN_SECRET` | Secret | 是 | ≥32 字节随机串，签发 HMAC 短期令牌 |
 | `ADMIN_USERNAME` | Variable | 否 | 管理员登录用户名，默认 `admin` |
+| `VERSION_REPO` | Variable | 否 | 版本检查读取的 GitHub 仓库，默认 `bobvane/cf-oug` |
 | `ADMIN_PASSWORD_HASH` | Secret | 是（管理页面） | 管理员 Basic Auth 的 PBKDF2 哈希；未设置则 `/admin` 返回 503 |
 | `RATE_LIMIT_PER_MIN` | Variable | 否 | 单 IP 每分钟上限，默认 60 |
 | `RATE_LIMIT_PER_HOUR` | Variable | 否 | 单 IP 每小时上限，默认 600 |
@@ -50,7 +51,7 @@
 - `GET /healthz`：`ok`，不鉴权、不限流。
 - `GET /v1/status`：公开只读 JSON（协议版本、当前限制），不暴露白名单。
 - `POST /v1/auth/token`：`{"scope":"repo:owner/repo"}` 或 `{"scope":"asset:owner/repo/tag/asset"}`，按 KV 白名单校验后签发 15 分钟 HMAC-SHA256 令牌；单 IP 20 次/小时。
-- `GET /admin`：浏览器原生 Basic Auth；展示仓库列表、添加表单、删除按钮与运行状态；POST 写操作同时校验同源（`Origin` / `Sec-Fetch-Site`）。
+- `GET /admin`：浏览器原生 Basic Auth；展示仓库列表、添加表单、删除按钮与运行状态；POST 写操作同时校验同源（`Origin` / `Sec-Fetch-Site`）。页面为奶白鸡蛋壳配色、整体居中；标题显示当前版本 `v<APP_VERSION>`，每次打开页面读取原仓库 `releases/latest`（60 秒短缓存），若有更高版本则在版本号旁显示红色圆点并可点击跳转 Release；后续每个版本须在 `bobvane/cf-oug` 发布对应 Release tag。
   - `POST /admin/repos`：添加仓库（表单或 JSON）。
   - `POST /admin/repos/delete`：删除仓库（表单或 JSON）。
   - `GET /admin/repos`：JSON 列出当前白名单。
