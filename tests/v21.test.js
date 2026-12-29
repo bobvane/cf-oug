@@ -21,7 +21,9 @@ async function hashForTest(password, iterations = 1000) {
 
 const ADMIN_HASH = await hashForTest('AdminPass-12345678');
 let ipCounter = 20;
-const ADMIN_HEADER = { authorization: `Basic ${b64u('admin:AdminPass-12345678')}` };
+// HTTP Basic Auth 必须是标准 Base64（含 + / =），不能用 base64url
+const basic = s => btoa(s);
+const ADMIN_HEADER = { authorization: `Basic ${basic('admin:AdminPass-12345678')}` };
 
 async function makeWorker(setupMock, overrides = {}) {
   const ip = `198.51.100.${ipCounter++}`;
@@ -236,17 +238,19 @@ test('管理员用户名校验：默认 admin，可通过 ADMIN_USERNAME 自定�
     const ok = await w.fetch('/admin', { headers: ADMIN_HEADER });
     assert.equal(ok.status, 200);
     const wrongUser = await w.fetch('/admin', {
-      headers: { authorization: `Basic ${b64u('anyone:AdminPass-12345678')}` },
+      headers: { authorization: `Basic ${basic('anyone:AdminPass-12345678')}` },
     });
     assert.equal(wrongUser.status, 401);
   } finally { await w.dispose(); }
 
   const custom = await makeWorker(null, { ADMIN_USERNAME: 'bobvane' });
   try {
+    const padded = basic('bobvane:AdminPass-12345678');
+    assert.ok(padded.includes('='), '确保测试覆盖 Base64 填充 =');
     const ok = await custom.fetch('/admin', {
-      headers: { authorization: `Basic ${b64u('bobvane:AdminPass-12345678')}` },
+      headers: { authorization: `Basic ${padded}` },
     });
-    assert.equal(ok.status, 200);
+    assert.equal(ok.status, 200, await ok.clone().text());
     const oldDefault = await custom.fetch('/admin', { headers: ADMIN_HEADER });
     assert.equal(oldDefault.status, 401);
   } finally { await custom.dispose(); }

@@ -113,6 +113,13 @@ function equal(a, b) {
   for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
   return d === 0;
 }
+function unb64(str) {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(str) || str.length % 4 !== 0) throw new Error("invalid base64");
+  const bin = atob(str);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return dec.decode(bytes);
+}
 async function hmac(secret, data) {
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, enc.encode(data));
@@ -173,7 +180,7 @@ async function requireAdmin(request, cfg) {
   if (!m) throw fail("AUTH_REQUIRED", 401, "Admin Basic Auth required", { "www-authenticate": 'Basic realm="CF-OUG"' });
   let decoded;
   try {
-    decoded = dec.decode(unb64u(m[1]));
+    decoded = unb64(m[1]);
   } catch {
     throw fail("AUTH_INVALID", 401, "Invalid Basic Auth");
   }
